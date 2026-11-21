@@ -3,6 +3,7 @@
   import { router, nav } from '../lib/router.svelte.ts';
   import { tv } from '../lib/tv.svelte.ts';
   import { demoMode } from '../lib/mydrive.svelte.ts';
+  import { updates } from '../lib/update.svelte.ts';
   let { title = 'DriveShare', tabs = false }: { title?: string; tabs?: boolean } = $props();
   const TABS = [
     { id: 'shares', label: 'Shares', to: '/' },
@@ -24,6 +25,7 @@
     </nav>
   {/if}
   <span class="grow"></span>
+  {#if updates.available}<button class="primary small" title="A new version of DriveShare is out" onclick={() => updates.refresh()}>Update ready · reload</button>{/if}
   <button class="ghost small" title="TV mode: bigger interface, remote-friendly" aria-pressed={tv.on} onclick={() => tv.toggle()}>
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
     {tv.on ? 'TV on' : 'TV'}

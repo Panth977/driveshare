@@ -13,6 +13,7 @@
   import { children as cacheChildren, folderMeta, noteUpdate, peek } from '../lib/listcache.ts';
   import { follow, sendToTv } from '../lib/remote.svelte.ts';
   import { profiles } from '../lib/profiles.svelte.ts';
+  import { updates } from '../lib/update.svelte.ts';
   import { rotateBlob } from '../lib/rotate.ts';
   import { namesIn } from '../lib/people.ts';
   import { noteFolder } from '../lib/recent.ts';
@@ -715,6 +716,7 @@
       <div class="acts">
         <label class="tog small"><input type="checkbox" bind:checked={onlyMedia} /> Photos & videos only</label>
         {#if !VIRTUAL[folderId]}<label class="tog small"><input type="checkbox" bind:checked={deep} /> Subfolders</label>{/if}
+        {#if tv.on}<button class="ghost icon" class:live={updates.available} title={updates.available ? 'Update ready: refresh (stays on this photo)' : 'Refresh the app (stays on this photo)'} aria-label="Refresh the app" onclick={() => updates.refresh()}>⟳</button>{/if}
         {#if tv.on && !VIRTUAL[folderId]}<button class="ghost" class:live={deep} aria-pressed={deep} title="Include files in subfolders" onclick={() => (deep = !deep)}>Subfolders</button>{/if}
         {#if cur && isImage(cur)}
           <button class="ghost icon" title="Zoom out (−)" aria-label="Zoom out" disabled={zoom <= 1} onclick={() => zoomBy(1 / 1.5)}>−</button>

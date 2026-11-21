@@ -5,8 +5,11 @@ class Router {
   constructor() {
     addEventListener('popstate', () => { this.path = location.pathname; this.search = location.search; });
   }
+  /** Set by lib/update: a newer build is out, so the next page change loads it fully. */
+  stale = false;
   nav(to: string, replace = false) {
     if (to === location.pathname + location.search) return;
+    if (this.stale) { const u = new URL(to, location.origin); u.searchParams.set('_v', Date.now().toString(36)); location[replace ? 'replace' : 'assign'](u.toString()); return; }
     history[replace ? 'replaceState' : 'pushState'](null, '', to);
     const u = new URL(to, location.origin);
     this.path = u.pathname;

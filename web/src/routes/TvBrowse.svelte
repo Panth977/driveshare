@@ -24,6 +24,7 @@
   import Saving from '../components/Saving.svelte';
   import { activity } from '../lib/activity.svelte.ts';
   import { profiles } from '../lib/profiles.svelte.ts';
+  import { updates } from '../lib/update.svelte.ts';
   import { forgetFolder, recentAsFiles, type RecentFolder } from '../lib/recent.ts';
 
   let { place }: { place: string } = $props();
@@ -277,6 +278,7 @@
       {/each}
     </nav>
     <span class="grow"></span>
+    <button class="refresh" class:new={updates.available} title="Refresh the app (stays on this page)" aria-label="Refresh the app" onclick={() => updates.refresh()}>⟳{#if updates.available}<span>Update ready</span>{/if}</button>
     <button class="me" onclick={() => (menuFor = { id: '__me', name: account.user?.email ?? '', mimeType: '' })} aria-label="Account">
       {#if account.user?.photo}<img src={account.user.photo} alt="" referrerpolicy="no-referrer" />{:else}<span>{(account.user?.email ?? 'D')[0]?.toUpperCase()}</span>{/if}
     </button>
@@ -363,6 +365,7 @@
         <h2>{profiles.current ? `${profiles.current.name} · ` : ''}{account.user?.email}</h2>
         {#if profiles.active}<button use:autofocus onclick={() => { menuFor = null; profiles.leave(); }}>Switch profile</button>{/if}
         <button use:autofocus={!profiles.active} onclick={() => { menuFor = null; void account.signOut(); }}>Sign out</button>
+        <button onclick={() => updates.refresh()}>{updates.available ? 'Update now (stays on this page)' : 'Refresh the app'}</button>
         {#if !inTvApp}<button onclick={() => { menuFor = null; tv.toggle(); }}>Leave TV mode</button>{/if}
         <button onclick={() => { menuFor = null; restoreFocus(); }}>Close</button>
       {:else}
@@ -405,6 +408,10 @@
   .places button { border: 0; background: transparent; color: var(--muted); font-size: 0.95rem; font-weight: 650; padding: 0.45rem 1rem; border-radius: 99px; white-space: nowrap; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; display: inline-block; }
   .places button.on { background: var(--raise); color: var(--ink); }
   .places button:focus { background: #fff; color: #0d0f12; }
+  .refresh { display: inline-flex; align-items: center; gap: 0.5rem; height: 2.4rem; min-width: 2.4rem; justify-content: center; border-radius: 99px; border: 0; background: var(--raise); color: var(--ink); font-size: 1.2rem; font-weight: 700; padding: 0 0.7rem; }
+  .refresh span { font-size: 0.85rem; }
+  .refresh.new { background: var(--acc, #7c9cff); color: #0d0f12; }
+  .refresh:focus { background: #fff; color: #0d0f12; }
   .me { width: 2.4rem; height: 2.4rem; border-radius: 50%; padding: 0; overflow: hidden; border: 0; background: var(--raise); display: grid; place-items: center; }
   .me img { width: 100%; height: 100%; }
   .head { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; margin: 0.6rem 0 1.2rem; }
