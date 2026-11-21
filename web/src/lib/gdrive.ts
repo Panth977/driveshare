@@ -65,7 +65,7 @@ export interface DriveApi {
   /** One page of Drive's change feed; `done` when `next` is the token to start from next time. */
   changes(pageToken: string, fields: string): Promise<{ changes: { fileId: string; removed?: boolean; file?: DFile }[]; next: string; done: boolean }>;
   createFolder(name: string, parent: string): Promise<DFile>;
-  update(id: string, patch: { name?: string; trashed?: boolean; starred?: boolean; appProperties?: Record<string, string | null> }): Promise<DFile>;
+  update(id: string, patch: { name?: string; trashed?: boolean; starred?: boolean; appProperties?: Record<string, string | null>; modifiedTime?: string }): Promise<DFile>;
   comments(id: string): Promise<DComment[]>;
   addComment(id: string, content: string): Promise<DComment>;
   permissions(id: string): Promise<DPermission[]>;
@@ -250,7 +250,7 @@ export class RestDrive implements DriveApi {
    * moves it to Drive's bin after DELETE_DAYS. `trashed: false` takes the labels off again. The
    * file's date stays as it was.
    */
-  async update(id: string, patch: { name?: string; trashed?: boolean; starred?: boolean; appProperties?: Record<string, string | null> }) {
+  async update(id: string, patch: { name?: string; trashed?: boolean; starred?: boolean; appProperties?: Record<string, string | null>; modifiedTime?: string }) {
     if (patch.trashed !== undefined) {
       const { trashed, ...rest } = patch;
       const now = await this.call<DFile>('GET', `${API}/files/${encodeURIComponent(id)}?fields=modifiedTime`);

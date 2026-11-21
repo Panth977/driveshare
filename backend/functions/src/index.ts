@@ -570,11 +570,56 @@ export const sweepNow = onCall(api.sweepNow, { ...opts, timeoutSeconds: 120 }, a
 
 /** One tick: only shares with linked accounts are read (one query when there are none). */
 // cpu 'gcf_gen1': a fraction of a CPU (the sweep mostly waits on Drive), billed at a sixth of a full one.
+/**
+ * A shared folder is one space: when someone with access removes a file or folder from it in Google
+ * Drive, it should be gone for everyone. Google does not bin a file you remove but don't own: it
+ * moves it to the owner's My Drive root (still using their storage). So each tick reads the share
+ * owner's change feed, and files that came from a share and now sit in the root go to the owner's
+ * bin: files handed over by the sweep (a transfers record) or uploaded through a share link
+ * (dsShare). Anything else in the root is left alone.
+ */
+async function binShareOrphans(ownerUid: string, shareIds: string[]): Promise<void> {
+  const d = await driveFor(ownerUid);
+  const stored = (await getDoc(driveDoc(ownerUid))).data() as { orphanFeed?: string } | undefined;
+  if (!stored?.orphanFeed) { await updateDoc(driveDoc(ownerUid), { orphanFeed: await d.startPageToken() } as never); return; }
+  const { files, next } = await d.orphanedSince(stored.orphanFeed);
+  for (const f of files) {
+    let shareId = f.appProperties?.dsShare && shareIds.includes(f.appProperties.dsShare) ? f.appProperties.dsShare : '';
+    let size = shareId ? Number(f.size ?? 0) : 0; // uploaded through the share link: counted in its usage
+    let known = false;
+    if (!shareId) {
+      for (const id of shareIds) {
+        const t = await getDoc(doc(collection(db, transfers, id), f.id));
+        if (t.exists() && (t.data() as { state?: string }).state === 'moved') { shareId = id; known = true; size = Number((t.data() as { size?: number }).size ?? 0); break; }
+      }
+    }
+    if (!shareId) continue; // not from a share: leave it alone
+    try {
+      await d.update(f.id, { trashed: true });
+      const b = writeBatch(db);
+      const ref = doc(collection(db, transfers, shareId), f.id);
+      if (known) b.set(ref, { state: 'deleted', at: now() } as never, { merge: true } as never);
+      else b.set(ref, { name: f.name, size: Number(f.size ?? 0), from: 'share link', state: 'deleted', at: now() } as never);
+      if (size) b.update(shareRef(shareId), { usedBytes: increment(-size), fileCount: increment(-1) } as never);
+      await b.commit();
+      console.log(`share ${shareId}: ${f.name} was removed from the shared folder in Drive; moved to the owner's bin`);
+    } catch (e) {
+      console.error(`orphan ${f.id}:`, e instanceof DriveError ? e.message : e);
+    }
+  }
+  await updateDoc(driveDoc(ownerUid), { orphanFeed: next } as never);
+}
+
 export const sweep = onSchedule({ schedule: process.env.SWEEP_SCHEDULE || 'every 5 minutes', region: REGION, secrets: SECRETS, timeoutSeconds: 540, memory: '256MiB', cpu: 'gcf_gen1' }, async () => {
   // Cloud Scheduler gives up on the call after 5 minutes: stop starting new hand-overs before that.
   // What is left waits for the next tick (sweepLeft on the share).
   const deadline = Date.now() + 250_000;
   const snap = await getDocs(query(collection(db, shares), where('linked', '==', true)));
+  const byOwner = new Map<string, string[]>();
+  for (const d of snap.docs) { const o = (d.data() as Share).ownerUid as string; if (o) byOwner.set(o, [...(byOwner.get(o) ?? []), d.id]); }
+  for (const [owner, ids] of byOwner) {
+    try { await binShareOrphans(owner, ids); } catch (e) { console.error(`orphans ${owner}:`, e instanceof DriveError ? e.message : e); }
+  }
   for (const d of snap.docs) {
     try {
       const r = await sweepOne(d.id, deadline);

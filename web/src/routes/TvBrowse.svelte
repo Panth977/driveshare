@@ -16,7 +16,7 @@
   import { toast } from '../lib/toast.svelte.ts';
   import { isBack, tv, inTvApp } from '../lib/tv.svelte.ts';
   import { children as cachedChildren, folderMeta, peek } from '../lib/listcache.ts';
-  import { FOLDER_MIME, turnCss, ago, bytesOf, duration, failText, isFolder, isVideo, kindOf, sortTv, thumb, type DFile } from '../lib/gdrive.ts';
+  import { FOLDER_MIME, turnCss, turnOf, isImage, ago, bytesOf, duration, failText, isFolder, isVideo, kindOf, sortTv, thumb, type DFile } from '../lib/gdrive.ts';
   import FileIcon from '../components/drive/FileIcon.svelte';
   import ShareDialog from '../components/drive/ShareDialog.svelte';
   import Prompt from '../components/drive/Prompt.svelte';
@@ -48,6 +48,64 @@
   let menuFor = $state<DFile | null>(null);
   let sharing = $state<DFile | null>(null);
   let confirmBin = $state<DFile | null>(null);
+  // Select mode (hold OK › Select): OK ticks tiles instead of opening them; the bar on top acts on all.
+  let selecting = $state(false);
+  let picked = $state<Record<string, true>>({});
+  let confirmMany = $state(false);
+  const pickedFiles = $derived((items ?? []).filter((f) => picked[f.id]));
+  const pickedImages = $derived(pickedFiles.length > 0 && pickedFiles.every((f) => isImage(f) && /^image\/(jpeg|jpg|png|webp)$/.test(f.mimeType)));
+  function startSelect(f?: DFile) { selecting = true; picked = f ? { [f.id]: true } : {}; }
+  function endSelect() { selecting = false; picked = {}; confirmMany = false; restoreFocus(); }
+  function togglePick(f: DFile) {
+    const { [f.id]: had, ...rest } = picked;
+    picked = had ? rest : { ...picked, [f.id]: true };
+  }
+  function pickAll() {
+    const all = (items ?? []).every((f) => picked[f.id]);
+    picked = all ? {} : Object.fromEntries((items ?? []).map((f) => [f.id, true as const]));
+  }
+  /** Turn every picked photo a quarter right: a dsTurn label (instant; the file and its date stay). */
+  async function rotatePicked() {
+    if (!(await profiles.allow('edit', (t) => toast.show(t)))) return;
+    const files = pickedFiles;
+    const turned = new Map(files.map((f) => [f.id, (turnOf(f) + 1) % 4]));
+    const apply = (back: boolean) => {
+      if (items) items = items.map((x) => turned.has(x.id) ? { ...x, appProperties: { ...(x.appProperties ?? {}), dsTurn: String(back ? (turned.get(x.id)! + 3) % 4 : turned.get(x.id)!) } } : x);
+    };
+    apply(false);
+    toast.show(`Turned ${files.length} photo${files.length === 1 ? '' : 's'}`, undefined, 1800);
+    for (const f of files) {
+      const k = turned.get(f.id)!;
+      void activity.run(`Rotate ${f.name}`, () => drive!.update(f.id, { appProperties: { dsTurn: k ? String(k) : null }, ...(f.modifiedTime ? { modifiedTime: f.modifiedTime } : {}) }),
+        () => { if (items) items = items.map((x) => (x.id === f.id ? { ...x, appProperties: { ...(x.appProperties ?? {}), dsTurn: String((k + 3) % 4) } } : x)); });
+    }
+  }
+  async function starPicked() {
+    if (!(await profiles.allow('edit', (t) => toast.show(t)))) return;
+    const files = pickedFiles;
+    const to = !files.every((f) => f.starred);
+    const set = (ids: Set<string>, v: boolean) => { if (items) items = items.map((x) => (ids.has(x.id) ? { ...x, starred: v } : x)); };
+    set(new Set(files.map((f) => f.id)), to);
+    toast.show(`${to ? 'Starred' : 'Removed star from'} ${files.length}`, undefined, 1800);
+    for (const f of files) void activity.run(to ? 'Star' : 'Remove star', () => drive!.update(f.id, { starred: to }), () => set(new Set([f.id]), !to));
+  }
+  async function askDeletePicked() {
+    if (await profiles.allow('bin', (t) => toast.show(t))) confirmMany = true;
+  }
+  function deletePicked() {
+    const files = pickedFiles;
+    const before = items ?? [];
+    const ids = new Set(files.map((f) => f.id));
+    items = before.filter((x) => !ids.has(x.id));
+    const saved = files.map((f) => activity.run(`Delete ${f.name}`, async () => { await drive!.update(f.id, { trashed: true }); sizes.local({ id: f.id, removed: true }); },
+      () => { if (items && !items.some((x) => x.id === f.id)) items = [...items, f]; }));
+    selecting = false; picked = {}; confirmMany = false;
+    toast.show(`Deleted ${files.length} item${files.length === 1 ? '' : 's'}`, { label: 'Undo', run: () => {
+      items = before;
+      for (const [i, f] of files.entries()) void activity.run(`Undo delete ${f.name}`, async () => { if (await saved[i]) sizes.local(await drive!.update(f.id, { trashed: false })); });
+    } });
+    void tick().then(restoreFocus);
+  }
   let gridEl = $state<HTMLElement | null>(null);
   /** Files whose thumbnail did not load (Docs, Sheets…): they show their icon instead. */
   let noThumb = $state<Record<string, true>>({});
@@ -147,7 +205,7 @@
     if (e.key !== 'Enter') return;
     if (pressTimer) clearTimeout(pressTimer);
     pressTimer = null;
-    if (!held) open(f);
+    if (!held) { if (selecting) togglePick(f); else open(f); }
   }
 
   // Star and bin show at once and save in the background (lib/activity); nothing waits for Drive.
@@ -176,6 +234,7 @@
     if (menuFor || sharing || confirmBin) return;
     // A key the viewer already used (its Back brought us here) is not ours to act on again.
     if (e.defaultPrevented) return;
+    if (isBack(e) && selecting) { e.preventDefault(); endSelect(); return; }
     if (isBack(e)) {
       // Handled = preventDefault, so the TV app knows to stay open; at the top it closes.
       if (allowed && place && allowed.some((f) => f.id === place)) { e.preventDefault(); nav('/drive'); }
@@ -243,6 +302,18 @@
     </div>
   </section>
 
+  {#if selecting}
+    <div class="selbar" role="toolbar" aria-label="Selection">
+      <b>{pickedFiles.length} selected</b>
+      <button onclick={pickAll}>{(items ?? []).length && (items ?? []).every((f) => picked[f.id]) ? 'Select none' : 'Select all'}</button>
+      {#if pickedImages && profiles.can('edit')}<button onclick={() => void rotatePicked()}>↻ Rotate</button>{/if}
+      {#if pickedFiles.length && profiles.can('edit')}<button onclick={() => void starPicked()}>{pickedFiles.every((f) => f.starred) ? '☆ Remove star' : '★ Star'}</button>{/if}
+      {#if pickedFiles.length && profiles.can('bin')}<button class="danger" onclick={() => void askDeletePicked()}>Delete</button>{/if}
+      <span class="grow"></span>
+      <button onclick={endSelect}>Done</button>
+    </div>
+  {/if}
+
   {#if mydrive.state === 'needs-full'}
     <div class="msg">Open DriveShare on your laptop once and allow full Drive access, then come back.</div>
   {:else if error}
@@ -259,7 +330,8 @@
         <button class="tile" data-id={f.id}
           onfocus={() => remember(f)}
           onkeydown={(e) => down(e, f)} onkeyup={(e) => up(e, f)}
-          onclick={(e) => { if (e.detail > 0) open(f); }}
+          class:picked={!!picked[f.id]}
+          onclick={(e) => { if (e.detail > 0) { if (selecting) togglePick(f); else open(f); } }}
           oncontextmenu={(e) => { e.preventDefault(); menuFor = f; }}>
           <div class="art" class:folder={isFolder(f) && !r?.file}>
             {#if r?.file && !noThumb[r.file.id] && thumb(r.file as DFile, 520)}<img src={thumb(r.file as DFile, 520)} alt="" loading="lazy" referrerpolicy="no-referrer" onerror={() => (noThumb = { ...noThumb, [r.file!.id]: true })} /><span class="badge">▶ Carry on</span>
@@ -267,6 +339,7 @@
             {:else}<FileIcon file={f} size={4} shared={f.shared} />{/if}
             {#if isVideo(f)}<span class="badge">▶ {duration(f.videoMediaMetadata?.durationMillis)}</span>{/if}
             {#if f.starred}<span class="star">★</span>{/if}
+            {#if selecting}<span class="tick" aria-hidden="true">{picked[f.id] ? '✓' : ''}</span>{/if}
           </div>
           <div class="name">{f.name}</div>
           <div class="meta num">{r ? `${t && t.files ? `${t.files.toLocaleString()} files · ` : ''}viewed ${ago(new Date(r.at).toISOString())}` : isFolder(f) ? (t && t.files ? `${t.files.toLocaleString()} files · ${formatBytes(t.bytes)}` : 'Folder') : `${kindOf(f)} · ${formatBytes(bytesOf(f))} · ${ago(f.modifiedTime)}`}</div>
@@ -277,7 +350,8 @@
   {/if}
 
   <footer class="keys">
-    <span><kbd>OK</kbd> open</span><span><kbd>hold OK</kbd> actions</span><span><kbd>Back</kbd> up</span>
+    {#if selecting}<span><kbd>OK</kbd> select</span><span><kbd>↑</kbd> actions for the selection</span><span><kbd>Back</kbd> stop selecting</span>
+    {:else}<span><kbd>OK</kbd> open</span><span><kbd>hold OK</kbd> actions · select</span><span><kbd>Back</kbd> up</span>{/if}
   </footer>
 </div>
 
@@ -301,6 +375,7 @@
           <button onclick={() => { menuFor = null; forgetFolder(f.id); items = items?.filter((x) => x.id !== f.id) ?? null; restoreFocus(); }}>Remove from Recent</button>
         {:else if isFolder(f)}<button onclick={() => { menuFor = null; previewAll(f); }}>Show everything, one by one</button>
           <button onclick={() => { menuFor = null; previewAll(f, true); }}>Show everything, with subfolders</button>{/if}
+        {#if !r && !restrictedHome}<button onclick={() => { const g = f; menuFor = null; if (selecting) togglePick(g); else startSelect(g); restoreFocus(); }}>{selecting ? (picked[f.id] ? 'Unselect' : 'Select') : 'Select (pick several)'}</button>{/if}
         {#if profiles.can('share')}<button onclick={async () => { menuFor = null; if (await profiles.allow('share', (t) => toast.show(t))) sharing = f; }}>Share link (QR code)</button>{/if}
         {#if profiles.can('edit') && !r}<button onclick={() => { menuFor = null; void star(f); restoreFocus(); }}>{f.starred ? 'Remove star' : 'Star'}</button>{/if}
         {#if profiles.can('bin') && !r}<button class="danger" onclick={async () => { menuFor = null; if (await profiles.allow('bin', (t) => toast.show(t))) confirmBin = f; else restoreFocus(); }}>Delete</button>{/if}
@@ -310,6 +385,10 @@
   </div>
 {/if}
 {#if sharing && drive}<ShareDialog {drive} file={sharing} onclose={() => { sharing = null; restoreFocus(); }} />{/if}
+{#if confirmMany}
+  <Prompt title={`Delete ${pickedFiles.length} item${pickedFiles.length === 1 ? '' : 's'}?`} ok="Delete" danger text="They stay in Google Drive for 7 days (restore them under Deleted on a computer), then go to Drive's bin."
+    onok={deletePicked} oncancel={() => { confirmMany = false; restoreFocus(); }} />
+{/if}
 {#if confirmBin}
   <Prompt title={`Delete “${confirmBin.name}”?`} ok="Delete" danger text="It stays in Google Drive for 7 days (restore it under Deleted on a computer), then goes to Drive's bin."
     onok={() => { const f = confirmBin!; confirmBin = null; void bin(f); }} oncancel={() => { confirmBin = null; restoreFocus(); }} />
@@ -341,6 +420,12 @@
   .grid { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); gap: 1.4rem 1.1rem; }
   .tile { min-width: 0; display: grid; gap: 0.35rem; text-align: left; padding: 0; border: 0; background: transparent; color: var(--ink); border-radius: 0.9rem; transition: transform 0.15s ease; }
   .tile:hover { background: transparent; }
+  .selbar { position: sticky; top: 4.2rem; z-index: 4; display: flex; align-items: center; gap: 0.6rem; padding: 0.7rem 1rem; margin: 0 0 1rem; border-radius: 1rem; background: var(--raise); }
+  .selbar b { margin-right: 0.6rem; }
+  .selbar button:focus { background: #fff; color: #0d0f12; }
+  .tick { position: absolute; top: 0.6rem; left: 0.6rem; width: 2rem; height: 2rem; border-radius: 50%; display: grid; place-items: center; font-weight: 800; border: 0.18rem solid #fff; background: rgb(0 0 0 / 0.35); color: #0d0f12; }
+  .tile.picked .tick { background: var(--acc, #7c9cff); }
+  .tile.picked .art { outline: 0.25rem solid var(--acc, #7c9cff); outline-offset: -0.25rem; }
   .tile:focus { outline: none; box-shadow: none; transform: scale(1.06); z-index: 1; }
   .tile:focus .art { box-shadow: 0 0 0 0.2rem #fff, 0 1.2rem 2.4rem -0.6rem rgb(0 0 0 / 0.8); }
   .art { position: relative; aspect-ratio: 16 / 10; border-radius: 0.8rem; overflow: hidden; background: var(--panel); display: grid; place-items: center; border: 1px solid var(--line); }

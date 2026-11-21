@@ -107,7 +107,7 @@ export class DemoDrive implements DriveApi {
   async changes() { return { changes: [], next: '1', done: true }; }
   async createFolder(name: string, parent: string) { const f: DFile = { id: id(), name, mimeType: FOLDER_MIME, parents: [parent], modifiedTime: new Date().toISOString(), ownedByMe: true }; this.files.set(f.id, f); return f; }
   // Saves take a moment, like Drive does (and `window.__demoFail = true` makes them fail, for tests).
-  async update(fid: string, patch: { name?: string; trashed?: boolean; starred?: boolean; appProperties?: Record<string, string | null> }) { await wait(700); if ((globalThis as { __demoFail?: boolean }).__demoFail) throw new Error('Demo failure'); const f = this.files.get(fid)!;
+  async update(fid: string, patch: { name?: string; trashed?: boolean; starred?: boolean; appProperties?: Record<string, string | null>; modifiedTime?: string }) { await wait(700); if ((globalThis as { __demoFail?: boolean }).__demoFail) throw new Error('Demo failure'); const f = this.files.get(fid)!;
     // Like the real client: deleting labels the file (dsDel) instead of binning it.
     if (patch.trashed !== undefined) { const { trashed, ...rest } = patch; Object.assign(f, rest); const ap = { ...(f.appProperties ?? {}) }; if (trashed) { ap.dsDel = '1'; ap.dsDelAt = String(Date.now()); } else { delete ap.dsDel; delete ap.dsDelAt; } f.appProperties = ap; }
     else Object.assign(f, patch);

@@ -489,14 +489,32 @@
   let stripH = $state(0);
   const toolbar = () => [...(topEl?.querySelectorAll<HTMLElement>('button:not([disabled]), a') ?? [])].filter((b) => b.offsetParent);
   // The toolbar button the remote was on last: ↑ comes back to it (Rotate, ↓, ↑ → Rotate again).
+  // Kept on every focus in the toolbar (not only when leaving it): pressing Delete moves the focus to
+  // the toast's Undo, and ↑ on the next photo must still come back to Delete. When that button is
+  // not there (a video has no Rotate), the one nearest the same spot across the bar is used.
   let lastBar = '';
+  let lastBarX = -1;
   const barKey = (b: HTMLElement) => b.getAttribute('aria-label') ?? b.getAttribute('title') ?? b.textContent?.trim() ?? '';
+  function noteBar(e: FocusEvent) {
+    const b = (e.target as HTMLElement | null)?.closest<HTMLElement>('button, a');
+    if (!b || !topEl?.contains(b)) return;
+    lastBar = barKey(b);
+    const r = b.getBoundingClientRect();
+    lastBarX = r.left + r.width / 2;
+  }
+  function lastBarButton(bs: HTMLElement[]): HTMLElement | undefined {
+    const same = lastBar ? bs.find((b) => barKey(b) === lastBar) : undefined;
+    if (same || lastBarX < 0) return same;
+    const mid = (b: HTMLElement) => { const r = b.getBoundingClientRect(); return r.left + r.width / 2; };
+    return bs.reduce<HTMLElement | undefined>((best, b) => (!best || Math.abs(mid(b) - lastBarX) < Math.abs(mid(best) - lastBarX) ? b : best), undefined);
+  }
   function toPicture() {
     const a = document.activeElement as HTMLElement | null;
-    if (a && topEl?.contains(a)) lastBar = barKey(a);
     a?.blur?.();
     wake();
   }
+  // Two OKs in a row on a picture zoom in (or back out).
+  let lastOk = 0;
   function tvKey(e: KeyboardEvent): boolean {
     const a = document.activeElement as HTMLElement | null;
     // Details/comments panel: its own focus moves (page-wide arrow navigation), nothing else here.
@@ -516,6 +534,7 @@
       wake();
       if (e.key === 'ArrowRight') { bs[Math.min(bs.length - 1, i + 1)]?.focus(); return stop(); }
       if (e.key === 'ArrowLeft') { bs[Math.max(0, i - 1)]?.focus(); return stop(); }
+      if (isBack(e) && zoom > 1) { resetZoom(); toPicture(); return stop(); }
       if (e.key === 'ArrowDown' || isBack(e)) { toPicture(); return stop(); }
       if (e.key === 'ArrowUp') return stop();
       return false; // OK clicks the focused button
@@ -523,6 +542,7 @@
     // The toast's Undo (focused right after binning on a TV): OK presses it.
     if (a?.closest('.toast') && e.key === 'Enter') return false;
     if (a && a !== document.body && !a.closest('.panel')) a.blur(); // nothing on the picture keeps focus
+    if (isBack(e) && zoom > 1) { resetZoom(); return stop(); } // Back zooms out before it leaves
     switch (e.key) {
       case 'ArrowRight': if (zoom > 1) pan(1, 0); else go(index + 1, !chrome); return stop();
       case 'ArrowLeft': if (zoom > 1) pan(-1, 0); else go(index - 1, !chrome); return stop();
@@ -532,8 +552,7 @@
         // Back on the button used last; else the first action (not Back, so a stray OK does not
         // leave the viewer).
         const bs = toolbar();
-        const last = lastBar ? bs.find((b) => barKey(b) === lastBar) : undefined;
-        (last ?? bs.find((b) => b.closest('.acts')) ?? bs[0])?.focus();
+        (lastBarButton(bs) ?? bs.find((b) => b.closest('.acts')) ?? bs[0])?.focus();
         return stop();
       }
       case 'ArrowDown':
@@ -544,7 +563,12 @@
       case 'Enter':
         if (videoId && !videoGo) { videoGo = true; wake(); }
         else if (videoEl) { videoEl.paused ? void videoEl.play() : videoEl.pause(); wake(); }
-        else { chrome = !chrome; if (chrome) wake(); }
+        else if (cur && isImage(cur) && Date.now() - lastOk < 450) {
+          // The second OK: undo the first one's bars toggle, and zoom.
+          lastOk = 0;
+          chrome = !chrome;
+          if (zoom > 1) resetZoom(); else zoomBy(2.5);
+        } else { lastOk = Date.now(); chrome = !chrome; if (chrome) wake(); }
         return stop();
     }
     return false;
@@ -680,7 +704,7 @@
   </main>
 {:else}
   <div class="viewer" class:hide={!chrome} class:withpanel={!!panel} style:--top="{chrome ? topH : 0}px" style:--bottom="{chrome && list && list.length > 1 ? stripH : 0}px">
-    <header class="top" data-chrome bind:this={topEl} bind:clientHeight={topH}>
+    <header class="top" data-chrome bind:this={topEl} onfocusin={noteBar} bind:clientHeight={topH}>
       <button class="ghost" onclick={back} aria-label="Back">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 18l-6-6 6-6"/></svg>{folder?.id === mydrive.rootId ? 'My Drive' : (folder?.name ?? '')}
       </button>

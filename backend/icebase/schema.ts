@@ -21,6 +21,8 @@ export const drive = collection('users/{uid}/private', {
     refreshToken: f.string(), scope: f.string(), updatedAt: f.timestamp(),
     /** Drive change-feed position of a linked account: the sweep walks its shares only when it has new files. */
     feedToken: f.optional(f.string()),
+    /** The owner's change-feed position for finding files removed from a share in Google Drive (orphans). */
+    orphanFeed: f.optional(f.string()),
   },
   indexes: [],
 });
@@ -120,7 +122,8 @@ export const transfers = collection('shares/{shareId}/transfers', {
     name: f.string(),
     size: f.number({ int: true, min: 0 }),
     from: f.string(),
-    state: f.enum(['moved', 'over-cap', 'failed']),
+    /** 'deleted': someone removed it from the shared folder in Google Drive, so it went to the owner's bin. */
+    state: f.enum(['moved', 'over-cap', 'failed', 'deleted']),
     error: f.optional(f.string()),
     at: f.timestamp(),
   },
