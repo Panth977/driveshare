@@ -1,5 +1,5 @@
 // A small Google Drive v3 REST client: only the calls DriveShare makes. `fetch` is injectable
-// so the tests run it against an in-memory Drive (test/fake-drive.ts).
+// (tests can run it against a fake).
 import { FOLDER_MIME } from '../../shared.ts';
 
 export type Fetch = typeof fetch;
@@ -72,54 +72,6 @@ export class Drive {
 
   startPageToken(): Promise<string> {
     return this.call<{ startPageToken: string }>('GET', `${API}/changes/startPageToken`).then((r) => r.startPageToken);
-  }
-
-  /**
-   * Did this account get new files of its own since `token`? (Drive's change feed: one or two calls,
-   * instead of walking a whole folder tree.) Returns the token to use next time.
-   */
-  async newOwnFiles(token: string): Promise<{ any: boolean; next: string }> {
-    let page = token;
-    let any = false;
-    for (let i = 0; i < 50; i++) {
-      const u = new URL(`${API}/changes`);
-      u.searchParams.set('pageToken', page);
-      u.searchParams.set('pageSize', '1000');
-      u.searchParams.set('spaces', 'drive');
-      u.searchParams.set('fields', 'nextPageToken,newStartPageToken,changes(removed,file(mimeType,ownedByMe,trashed))');
-      const r = await this.call<{ nextPageToken?: string; newStartPageToken?: string; changes: { removed?: boolean; file?: { mimeType: string; ownedByMe?: boolean; trashed?: boolean } }[] }>('GET', u.toString());
-      any ||= r.changes.some((c) => !c.removed && c.file?.ownedByMe && !c.file.trashed && c.file.mimeType !== FOLDER_MIME);
-      if (r.newStartPageToken) return { any, next: r.newStartPageToken };
-      page = r.nextPageToken!;
-    }
-    return { any: true, next: token };
-  }
-
-  /**
-   * Files of this account that landed in its My Drive root (or in no folder at all) since `token`,
-   * still theirs and not in the bin: what Google Drive does when someone else (an editor) removes a
-   * file they don't own from a shared folder. Returns them and the token to use next time.
-   */
-  async orphanedSince(token: string): Promise<{ files: DriveFile[]; next: string }> {
-    const root = (await this.get('root')).id;
-    let page = token;
-    const files = new Map<string, DriveFile>();
-    for (let i = 0; i < 60; i++) {
-      const u = new URL(`${API}/changes`);
-      u.searchParams.set('pageToken', page);
-      u.searchParams.set('pageSize', '1000');
-      u.searchParams.set('spaces', 'drive');
-      u.searchParams.set('fields', `nextPageToken,newStartPageToken,changes(fileId,removed,file(${FILE_FIELDS},ownedByMe))`);
-      const r = await this.call<{ nextPageToken?: string; newStartPageToken?: string; changes: { fileId: string; removed?: boolean; file?: DriveFile & { ownedByMe?: boolean } }[] }>('GET', u.toString());
-      for (const c of r.changes) {
-        const f = c.file;
-        if (!c.removed && f && f.ownedByMe && !f.trashed && (!f.parents?.length || f.parents.includes(root))) files.set(f.id, f);
-        else files.delete(c.fileId);
-      }
-      if (r.newStartPageToken) return { files: [...files.values()], next: r.newStartPageToken };
-      page = r.nextPageToken!;
-    }
-    return { files: [...files.values()], next: page };
   }
 
   get(id: string): Promise<DriveFile> {

@@ -1,7 +1,12 @@
-// The owner's whole Drive, straight from the browser. The backend only mints a short-lived access
-// token (driveAccess); every list, preview, comment and upload goes from here to Google directly,
-// so a 5 TB Drive costs the functions one call an hour.
+// Your whole Drive, straight from the browser. The backend only mints a short-lived access token
+// (driveAccess); every list, preview, comment and upload goes from here to Google directly, so a
+// 5 TB Drive costs the functions one call an hour.
+//
+// A folder someone shared with you inside DriveShare (a grant) uses the same client pointed at the
+// gateway (gateway/, a Cloudflare Worker) with your own Firebase ID token: the gateway checks the
+// grant and talks to Google with the owner's token, which never reaches this browser.
 import { FOLDER_MIME } from '@driveshare/backend/shared';
+import { deployment } from '@driveshare/backend/deployment';
 import { auth, driveAccess, errorText } from './icebase.ts';
 import { noteUpdate } from './listcache.ts';
 
@@ -9,6 +14,8 @@ export { FOLDER_MIME };
 
 export interface DFile {
   id: string;
+  /** Set on files read through a grant (the gateway): the grant id. Previews and streams go through it too. */
+  _g?: string;
   /** Our labels. dsPlay/dsPlaySize: an MP4 copy to play instead (tools/convert-videos.mjs). */
   appProperties?: Record<string, string>;
   name: string;
@@ -88,6 +95,8 @@ export interface DriveApi {
 }
 
 const API = 'https://www.googleapis.com/drive/v3';
+/** The gateway's Drive API for one grant. */
+export const gatewayApi = (grantId: string) => `${deployment.gatewayUrl}/g/${encodeURIComponent(grantId)}/drive/v3`;
 const TOKEN_KEY = 'ds.driveToken';
 function readSavedToken(uid: string): { value: string; until: number; email: string } | null {
   try {
@@ -101,10 +110,25 @@ const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 export class RestDrive implements DriveApi {
   private tok: { value: string; until: number } | null = null;
   private pending: Promise<string> | null = null;
+  private freshId = false;
   email = '';
+  private readonly api: string;
+  private readonly up: string;
 
-  constructor() {
-    setTokenSource((fresh) => { if (fresh) this.dropToken(); return this.token(); });
+  /** No grant: your own Drive at Google. A grant id: that shared folder, through the gateway. */
+  constructor(readonly grant?: string) {
+    this.api = grant ? gatewayApi(grant) : API;
+    this.up = grant ? `${deployment.gatewayUrl}/g/${encodeURIComponent(grant)}/upload/drive/v3` : UPLOAD;
+    if (!grant) setTokenSource((fresh) => { if (fresh) this.dropToken(); return this.token(); });
+  }
+
+  /** Files read through a grant carry its id, so previews and streams know to use the gateway. */
+  private mark<T>(v: T): T {
+    if (!this.grant || !v || typeof v !== 'object') return v;
+    const o = v as { id?: string; files?: DFile[]; _g?: string };
+    if (Array.isArray(o.files)) for (const f of o.files) f._g = this.grant;
+    else if (typeof o.id === 'string') o._g = this.grant;
+    return v;
   }
 
   /**
@@ -112,6 +136,13 @@ export class RestDrive implements DriveApi {
    * reloading the page or opening a new tab costs no function call: one call an hour at most.
    */
   async token(): Promise<string> {
+    if (this.grant) {
+      // Your own Firebase session (the gateway checks it): renewed by the SDK, cached for an hour.
+      const u = auth.currentUser;
+      if (!u) throw new DriveFail(401, 'Sign in first');
+      const fresh = this.freshId; this.freshId = false;
+      return u.getIdToken(fresh);
+    }
     if (this.tok && Date.now() < this.tok.until) return this.tok.value;
     const uid = auth.currentUser?.uid ?? '';
     const saved = readSavedToken(uid);
@@ -132,7 +163,7 @@ export class RestDrive implements DriveApi {
   }
 
   /** Google said the token is bad (revoked, or the clock lied): forget it and ask again. */
-  private dropToken() { this.tok = null; localStorage.removeItem(TOKEN_KEY); }
+  private dropToken() { if (this.grant) { this.freshId = true; return; } this.tok = null; localStorage.removeItem(TOKEN_KEY); }
 
   private async call<T>(method: string, url: string, body?: unknown, attempt = 0): Promise<T> {
     const res = await fetch(url, {
@@ -141,7 +172,7 @@ export class RestDrive implements DriveApi {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     if (res.status === 204) return undefined as T;
-    const json = await res.json().catch(() => ({}));
+    const json = this.mark(await res.json().catch(() => ({})));
     if (!res.ok) {
       const e = (json as { error?: { message?: string; errors?: { reason?: string }[] } }).error;
       const reason = e?.errors?.[0]?.reason;
@@ -156,7 +187,7 @@ export class RestDrive implements DriveApi {
   }
 
   async about() {
-    const r = await this.call<{ user?: { emailAddress?: string }; storageQuota?: Quota }>('GET', `${API}/about?fields=user(emailAddress),storageQuota`);
+    const r = await this.call<{ user?: { emailAddress?: string }; storageQuota?: Quota }>('GET', `${this.api}/about?fields=user(emailAddress),storageQuota`);
     return { email: r.user?.emailAddress ?? '', quota: r.storageQuota ?? {} };
   }
 
@@ -170,7 +201,7 @@ export class RestDrive implements DriveApi {
     const out: DFile[] = [];
     let page: string | undefined;
     do {
-      const u = new URL(`${API}/files`);
+      const u = new URL(`${this.api}/files`);
       u.searchParams.set('q', q);
       u.searchParams.set('fields', `nextPageToken,files(${FIELDS})`);
       u.searchParams.set('pageSize', String(Math.min(1000, opts.max ?? 1000)));
@@ -189,7 +220,7 @@ export class RestDrive implements DriveApi {
   }
 
   get(id: string) {
-    return this.call<DFile>('GET', `${API}/files/${encodeURIComponent(id)}?fields=${FIELDS}`);
+    return this.call<DFile>('GET', `${this.api}/files/${encodeURIComponent(id)}?fields=${FIELDS}`);
   }
 
   /**
@@ -211,7 +242,7 @@ export class RestDrive implements DriveApi {
         const slice = slices[next++]!;
         let page: string | undefined;
         do {
-          const u = new URL(`${API}/files`);
+          const u = new URL(`${this.api}/files`);
           u.searchParams.set('q', `trashed = false and ${slice}`);
           u.searchParams.set('fields', `nextPageToken,files(${fields})`);
           u.searchParams.set('pageSize', '1000');
@@ -226,11 +257,11 @@ export class RestDrive implements DriveApi {
   }
 
   async startPageToken() {
-    return (await this.call<{ startPageToken: string }>('GET', `${API}/changes/startPageToken`)).startPageToken;
+    return (await this.call<{ startPageToken: string }>('GET', `${this.api}/changes/startPageToken`)).startPageToken;
   }
 
   async changes(pageToken: string, fields: string) {
-    const u = new URL(`${API}/changes`);
+    const u = new URL(`${this.api}/changes`);
     u.searchParams.set('pageToken', pageToken);
     u.searchParams.set('pageSize', '1000');
     u.searchParams.set('spaces', 'drive');
@@ -241,7 +272,7 @@ export class RestDrive implements DriveApi {
   }
 
   createFolder(name: string, parent: string) {
-    return this.call<DFile>('POST', `${API}/files?fields=${FIELDS}`, { name, mimeType: FOLDER_MIME, parents: [parent] });
+    return this.call<DFile>('POST', `${this.api}/files?fields=${FIELDS}`, { name, mimeType: FOLDER_MIME, parents: [parent] });
   }
 
   /**
@@ -253,36 +284,36 @@ export class RestDrive implements DriveApi {
   async update(id: string, patch: { name?: string; trashed?: boolean; starred?: boolean; appProperties?: Record<string, string | null>; modifiedTime?: string }) {
     if (patch.trashed !== undefined) {
       const { trashed, ...rest } = patch;
-      const now = await this.call<DFile>('GET', `${API}/files/${encodeURIComponent(id)}?fields=modifiedTime`);
+      const now = await this.call<DFile>('GET', `${this.api}/files/${encodeURIComponent(id)}?fields=modifiedTime`);
       const body = { ...rest, modifiedTime: now.modifiedTime, appProperties: { ...(rest.appProperties ?? {}), dsDel: trashed ? '1' : null, dsDelAt: trashed ? String(Date.now()) : null } };
-      return this.call<DFile>('PATCH', `${API}/files/${encodeURIComponent(id)}?fields=${FIELDS}`, body).then((f) => { noteUpdate(f, patch); return f; });
+      return this.call<DFile>('PATCH', `${this.api}/files/${encodeURIComponent(id)}?fields=${FIELDS}`, body).then((f) => { noteUpdate(f, patch); return f; });
     }
-    return this.call<DFile>('PATCH', `${API}/files/${encodeURIComponent(id)}?fields=${FIELDS}`, patch).then((f) => { noteUpdate(f, patch); return f; });
+    return this.call<DFile>('PATCH', `${this.api}/files/${encodeURIComponent(id)}?fields=${FIELDS}`, patch).then((f) => { noteUpdate(f, patch); return f; });
   }
 
   async comments(id: string) {
-    const r = await this.call<{ comments: DComment[] }>('GET', `${API}/files/${encodeURIComponent(id)}/comments?pageSize=100&fields=comments(id,content,createdTime,resolved,author(displayName,photoLink,me))`);
+    const r = await this.call<{ comments: DComment[] }>('GET', `${this.api}/files/${encodeURIComponent(id)}/comments?pageSize=100&fields=comments(id,content,createdTime,resolved,author(displayName,photoLink,me))`);
     return r.comments ?? [];
   }
 
   addComment(id: string, content: string) {
-    return this.call<DComment>('POST', `${API}/files/${encodeURIComponent(id)}/comments?fields=id,content,createdTime,resolved,author(displayName,photoLink,me)`, { content });
+    return this.call<DComment>('POST', `${this.api}/files/${encodeURIComponent(id)}/comments?fields=id,content,createdTime,resolved,author(displayName,photoLink,me)`, { content });
   }
 
   async permissions(id: string) {
-    return (await this.call<{ permissions: DPermission[] }>('GET', `${API}/files/${encodeURIComponent(id)}/permissions?fields=permissions(id,type,role,emailAddress)`)).permissions ?? [];
+    return (await this.call<{ permissions: DPermission[] }>('GET', `${this.api}/files/${encodeURIComponent(id)}/permissions?fields=permissions(id,type,role,emailAddress)`)).permissions ?? [];
   }
 
   async shareAnyone(id: string): Promise<string> {
     const has = (await this.permissions(id)).some((p) => p.type === 'anyone');
-    if (!has) await this.call('POST', `${API}/files/${encodeURIComponent(id)}/permissions?fields=id`, { type: 'anyone', role: 'reader', allowFileDiscovery: false });
-    const f = await this.call<{ webViewLink?: string }>('GET', `${API}/files/${encodeURIComponent(id)}?fields=webViewLink`);
+    if (!has) await this.call('POST', `${this.api}/files/${encodeURIComponent(id)}/permissions?fields=id`, { type: 'anyone', role: 'reader', allowFileDiscovery: false });
+    const f = await this.call<{ webViewLink?: string }>('GET', `${this.api}/files/${encodeURIComponent(id)}?fields=webViewLink`);
     return f.webViewLink ?? `https://drive.google.com/file/d/${id}/view`;
   }
 
   async unshareAnyone(id: string): Promise<void> {
     for (const p of (await this.permissions(id)).filter((p) => p.type === 'anyone')) {
-      await this.call('DELETE', `${API}/files/${encodeURIComponent(id)}/permissions/${p.id}`);
+      await this.call('DELETE', `${this.api}/files/${encodeURIComponent(id)}/permissions/${p.id}`);
     }
   }
 
@@ -290,7 +321,7 @@ export class RestDrive implements DriveApi {
     // A new revision keeps the file's id, place, links and comments; parents may not be sent then.
     const body = replace ? { ...(meta.modifiedTime ? { modifiedTime: meta.modifiedTime } : {}) } : meta;
     for (let attempt = 0; ; attempt++) {
-      const res = await fetch(replace ? `${UPLOAD}/files/${encodeURIComponent(replace)}?uploadType=resumable&fields=id,name,size,parents` : `${UPLOAD}/files?uploadType=resumable&fields=id,name,size,parents`, {
+      const res = await fetch(replace ? `${this.up}/files/${encodeURIComponent(replace)}?uploadType=resumable&fields=id,name,size,parents` : `${this.up}/files?uploadType=resumable&fields=id,name,size,parents`, {
         method: replace ? 'PATCH' : 'POST',
         headers: {
           authorization: `Bearer ${await this.token()}`,
@@ -317,10 +348,10 @@ export class RestDrive implements DriveApi {
       file,
       `\r\n--${boundary}--`,
     ]);
-    const url = replace ? `${UPLOAD}/files/${encodeURIComponent(replace)}?uploadType=multipart&fields=id,name,size,parents,mimeType,modifiedTime,thumbnailLink,imageMediaMetadata(width,height,rotation)` : `${UPLOAD}/files?uploadType=multipart&fields=id,name,size,parents,mimeType,modifiedTime,thumbnailLink,imageMediaMetadata(width,height,rotation)`;
+    const url = replace ? `${this.up}/files/${encodeURIComponent(replace)}?uploadType=multipart&fields=id,name,size,parents,mimeType,modifiedTime,thumbnailLink,imageMediaMetadata(width,height,rotation)` : `${this.up}/files?uploadType=multipart&fields=id,name,size,parents,mimeType,modifiedTime,thumbnailLink,imageMediaMetadata(width,height,rotation)`;
     for (let attempt = 0; ; attempt++) {
       const res = await fetch(url, { method: replace ? 'PATCH' : 'POST', headers: { authorization: `Bearer ${await this.token()}`, 'content-type': `multipart/related; boundary=${boundary}` }, body, ...(signal ? { signal } : {}) });
-      if (res.ok) return (await res.json()) as DFile;
+      if (res.ok) return this.mark((await res.json()) as DFile);
       if (res.status === 401 && attempt < 1) { this.dropToken(); continue; }
       const e = (await res.json().catch(() => ({}))) as { error?: { message?: string; errors?: { reason?: string }[] } };
       throw new DriveFail(res.status, e.error?.message ?? `Drive answered ${res.status}`, e.error?.errors?.[0]?.reason);
@@ -328,7 +359,7 @@ export class RestDrive implements DriveApi {
   }
 
   async download(f: DFile): Promise<Blob> {
-    const res = await fetch(`${API}/files/${encodeURIComponent(f.id)}?alt=media`, { headers: { authorization: `Bearer ${await this.token()}` } });
+    const res = await fetch(`${this.api}/files/${encodeURIComponent(f.id)}?alt=media`, { headers: { authorization: `Bearer ${await this.token()}` } });
     if (!res.ok) throw new DriveFail(res.status, `Could not download ${f.name} (${res.status})`);
     return res.blob();
   }
@@ -336,14 +367,14 @@ export class RestDrive implements DriveApi {
   async mediaUrl(f: DFile): Promise<string> {
     // With the media worker in charge, originals come through its cache (fetched once, kept).
     if (navigator.serviceWorker?.controller) { await this.token(); return originalUrl(f); }
-    const res = await fetch(`${API}/files/${encodeURIComponent(f.id)}?alt=media`, { headers: { authorization: `Bearer ${await this.token()}` } });
+    const res = await fetch(`${this.api}/files/${encodeURIComponent(f.id)}?alt=media`, { headers: { authorization: `Bearer ${await this.token()}` } });
     if (!res.ok) throw new DriveFail(res.status, `Could not load ${f.name} (${res.status})`);
     return URL.createObjectURL(await res.blob());
   }
 
   streamUrl(f: DFile): string {
     const p = playable(f);
-    return `/__media/${encodeURIComponent(p.id)}?size=${p.size}&type=${encodeURIComponent(p.type)}`;
+    return `/__media/${encodeURIComponent(p.id)}?size=${p.size}&type=${encodeURIComponent(p.type)}${grantQ(f)}`;
   }
 }
 
@@ -367,8 +398,10 @@ export function playable(f: DFile): { id: string; size: number; type: string } {
 /** Ask the media worker to fetch a video's first and last bytes now, so it starts quickly. */
 export function warmVideo(f: DFile): void {
   const p = playable(f);
-  navigator.serviceWorker?.controller?.postMessage({ type: 'warm', id: p.id, size: p.size });
+  navigator.serviceWorker?.controller?.postMessage({ type: 'warm', id: p.id, size: p.size, g: f._g ?? '' });
 }
+/** Media-worker URLs of a file read through a grant name it, so the worker goes through the gateway. */
+const grantQ = (f: Pick<DFile, '_g'>) => (f._g ? `&g=${encodeURIComponent(f._g)}` : '');
 
 // ─── the media service worker: lets <video> stream Drive files with our token ─────────────
 
@@ -380,10 +413,16 @@ export const setTokenSource = (fn: (fresh: boolean) => Promise<string>) => { tok
 
 export function startMediaWorker(): Promise<ServiceWorkerRegistration | null> {
   swReady ??= ('serviceWorker' in navigator
-    ? navigator.serviceWorker.register('/media-sw.js', { scope: '/' }).then(async (r) => {
+    ? navigator.serviceWorker.register(`/media-sw.js?gw=${encodeURIComponent(deployment.gatewayUrl)}`, { scope: '/' }).then(async (r) => {
       await navigator.serviceWorker.ready;
       navigator.serviceWorker.addEventListener('message', async (e) => {
         if (e.data?.type !== 'need-token' || !e.ports[0]) return;
+        if (e.data.g) {
+          // Through the gateway: your own Firebase ID token (renewed when the gateway refused it).
+          const t = await auth.currentUser?.getIdToken(!!e.data.stale).catch(() => '') ?? '';
+          e.ports[0].postMessage({ token: t });
+          return;
+        }
         const fresh = e.data.stale && e.data.stale === lastToken;
         if (fresh) forgetDriveToken();
         e.ports[0].postMessage({ token: tokenSource ? await tokenSource(!!fresh).catch(() => lastToken) : lastToken });
@@ -431,11 +470,11 @@ export function thumb(f: DFile, px: number): string | undefined {
   const link = f.thumbnailLink.replace(/=s\d+(-[a-z0-9-]+)?$/i, `=s${Math.round(px)}`);
   if (link.startsWith('data:') || !navigator.serviceWorker?.controller) return link;
   // Through the media worker: cached by file, size and version; an expired link is renewed there.
-  return `/__thumb/${encodeURIComponent(f.id)}?s=${Math.round(px)}&v=${encodeURIComponent(f.modifiedTime ?? '')}&u=${encodeURIComponent(link)}`;
+  return `/__thumb/${encodeURIComponent(f.id)}?s=${Math.round(px)}&v=${encodeURIComponent(f.modifiedTime ?? '')}&u=${encodeURIComponent(link)}${grantQ(f)}`;
 }
 
 /** An original file through the media worker's cache (keyed by file and version). */
-export const originalUrl = (f: DFile) => `/__orig/${encodeURIComponent(f.id)}?v=${encodeURIComponent(f.modifiedTime ?? '')}&size=${bytesOf(f)}`;
+export const originalUrl = (f: DFile) => `/__orig/${encodeURIComponent(f.id)}?v=${encodeURIComponent(f.modifiedTime ?? '')}&size=${bytesOf(f)}${grantQ(f)}`;
 
 export function kindOf(f: Pick<DFile, 'mimeType' | 'name'>): string {
   const m = f.mimeType;

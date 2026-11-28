@@ -1,13 +1,14 @@
 import { collection, defineSchema, f, index } from '@panth977/icebase/schema';
 
-/** One doc per Google account that signed in: the owner (admin) or a linked account. */
+/** One doc per Google account that signed in (the admin, people something was shared with, and their own sharers). */
 export const users = collection('users', {
   fields: {
     email: f.string(),
     name: f.string(),
     photo: f.optional(f.string()),
-    role: f.enum(['admin', 'linked']),
-    /** Drive access we hold for this account: 'file' (drive.file) or 'full' (drive). */
+    /** Left from before grants (ORCH-85); no longer read. */
+    role: f.optional(f.enum(['admin', 'linked'])),
+    /** Drive access we hold for this account: 'file' (drive.file) or 'full' (drive). None: signed in without Drive. */
     driveScope: f.optional(f.enum(['file', 'full'])),
     createdAt: f.timestamp(),
     lastLogin: f.timestamp(),
@@ -19,10 +20,6 @@ export const users = collection('users', {
 export const drive = collection('users/{uid}/private', {
   fields: {
     refreshToken: f.string(), scope: f.string(), updatedAt: f.timestamp(),
-    /** Drive change-feed position of a linked account: the sweep walks its shares only when it has new files. */
-    feedToken: f.optional(f.string()),
-    /** The owner's change-feed position for finding files removed from a share in Google Drive (orphans). */
-    orphanFeed: f.optional(f.string()),
   },
   indexes: [],
 });
@@ -83,19 +80,11 @@ export const shares = collection('shares', {
     passwordHash: f.optional(f.string()),
     /** Anyone with the link may also open the folder in Drive (read-only). */
     publicView: f.boolean(),
-    /** Google accounts that drop files straight into the Drive folder; the sweep moves them to the owner. */
-    linkedEmails: f.array(f.string(), { max: 50 }),
-    /** Some linked email is set (so the scheduled sweep can find the shares it has work for). */
-    linked: f.boolean(),
     createdAt: f.timestamp(),
     updatedAt: f.timestamp(),
     lastSync: f.optional(f.timestamp()),
-    lastSweep: f.optional(f.timestamp()),
-    lastError: f.optional(f.string()),
-    /** Files from linked accounts still waiting after the last run (it ran out of time; the next run goes on). */
-    sweepLeft: f.optional(f.number({ int: true, min: 0 })),
   },
-  indexes: [index('ownerUid'), index('linkedEmails'), index('linked')],
+  indexes: [index('ownerUid')],
 });
 
 /** One file sent through the upload link. */
@@ -116,18 +105,30 @@ export const uploads = collection('shares/{shareId}/uploads', {
   indexes: [index('state', 'expiresAt'), index('createdAt')],
 });
 
-/** A file a linked account dropped into the folder, and what the sweep did with it. */
-export const transfers = collection('shares/{shareId}/transfers', {
+/**
+ * A grant: an owner lets another Google account into one folder of the owner's Drive, inside
+ * DriveShare only. Nothing changes in Google Drive (no permission, nothing in their "Shared with me"):
+ * the gateway (gateway/) works on the folder with the owner's credentials and checks every request
+ * against the grant. Written only by functions. Id = hash of folder + email (one grant per pair).
+ */
+export const grants = collection('grants', {
   fields: {
-    name: f.string(),
-    size: f.number({ int: true, min: 0 }),
-    from: f.string(),
-    /** 'deleted': someone removed it from the shared folder in Google Drive, so it went to the owner's bin. */
-    state: f.enum(['moved', 'over-cap', 'failed', 'deleted']),
-    error: f.optional(f.string()),
-    at: f.timestamp(),
+    ownerUid: f.string(),
+    ownerEmail: f.string(),
+    ownerName: f.string(),
+    folderId: f.string(),
+    folderName: f.string({ max: 300 }),
+    granteeEmail: f.string(),
+    /** admin: upload, new folders, move, delete. viewer: look, download, rename, rotate, star, comment. */
+    role: f.enum(['admin', 'viewer']),
+    /** Bytes an admin may add through this grant (0 = no cap). */
+    capBytes: f.number({ int: true, min: 0 }),
+    /** Bytes added through this grant (uploads counted when they start; grantRecount recounts). */
+    usedBytes: f.number({ int: true, min: 0 }),
+    createdAt: f.timestamp(),
+    updatedAt: f.timestamp(),
   },
-  indexes: [index('at')],
+  indexes: [index('ownerUid'), index('granteeEmail'), index('ownerEmail')],
 });
 
 /**
@@ -152,4 +153,4 @@ export const tvLogins = collection('tvLogins', {
   indexes: [],
 });
 
-export const schema = defineSchema({ users, drive, remote, settings, shares, uploads, transfers, tvLogins });
+export const schema = defineSchema({ users, drive, remote, settings, shares, uploads, grants, tvLogins });

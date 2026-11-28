@@ -1,0 +1,10 @@
+# DriveShare gateway (see src/index.js). Deployment values: your Functions URL and web origins.
+# Secret: `wrangler secret put GATEWAY_KEY` (same value as the GATEWAY_KEY secret of the functions).
+name = "driveshare-gateway"
+main = "src/index.js"
+compatibility_date = "2025-11-01"
+workers_dev = true
+
+[vars]
+FUNCTIONS_URL = "https://asia-south1-driveshare-p977.cloudfunctions.net"
+ORIGINS = "https://driveshare-p977.web.app,https://driveshare-p977.firebaseapp.com,http://localhost:5191"

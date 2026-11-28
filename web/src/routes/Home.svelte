@@ -6,7 +6,7 @@
   import { profiles } from '../lib/profiles.svelte.ts';
   import ProfilePicker from '../components/profiles/ProfilePicker.svelte';
   import PinPad from '../components/profiles/PinPad.svelte';
-  import { linked } from '../lib/linked.svelte.ts';
+  import { grants } from '../lib/grants.svelte.ts';
   import { demoMode, mydrive } from '../lib/mydrive.svelte.ts';
   import TopBar from '../components/TopBar.svelte';
   import SignIn from '../components/SignIn.svelte';
@@ -17,8 +17,14 @@
   import ProfilesEditor from '../components/profiles/ProfilesEditor.svelte';
   import { tv } from '../lib/tv.svelte.ts';
 
-  // Linked accounts get the same app on their own Drive (My Drive, Viewer), plus the folders they are linked to.
-  $effect(() => { linked.load(); });
+  // Folders shared with you (and by you) inside DriveShare.
+  $effect(() => { if (account.user) void grants.load(); });
+
+  // /g/<grant>/… is a folder shared with you: the same Finder, viewer and TV, on that folder.
+  const space = $derived(/^\/g\/([\w-]+)(\/.*)?$/.exec(router.path));
+  const grantId = $derived(space?.[1] ?? '');
+  const rest = $derived(space ? (space[2] && space[2] !== '/' ? space[2] : '/drive') : router.path);
+  const grant = $derived(mydrive.grant);
 
   // Household profiles (who may do what on a shared TV).
   $effect(() => { if (account.user) profiles.watch(); });
@@ -34,13 +40,13 @@
     });
   });
 
-  const view = $derived(/^\/view(?:\/([\w-]+))?(?:\/([\w-]+))?/.exec(router.path));
-  const drive = $derived(/^\/drive(?:\/([\w-]+))?/.exec(router.path));
+  const view = $derived(/^\/view(?:\/([\w-]+))?(?:\/([\w-]+))?/.exec(rest));
+  const drive = $derived(/^\/drive(?:\/([\w-]+))?/.exec(rest));
   // A TV profile kept to some folders: anything else (a link, Send to TV, Back past its folder) is refused.
   const target = $derived(view ? (view[1] ?? '') : drive ? (drive[1] ?? '') : '');
   let gate = $state<{ key: string; ok: boolean } | null>(null);
   const gateKey = $derived(`${profiles.currentId}:${target}`);
-  const kept = $derived(tv.on && !!profiles.folders && !!target);
+  const kept = $derived(tv.on && !!profiles.folders && !!target && !grantId);
   $effect(() => {
     if (!kept) return;
     const key = gateKey;
@@ -50,18 +56,24 @@
     void profiles.canSee(target, d).then((ok) => { if (key === gateKey) gate = { key, ok }; });
   });
   const focusMe = (el: HTMLElement) => { setTimeout(() => el.focus(), 60); };
-  const allowed = $derived(demoMode || account.user?.role === 'admin' || account.user?.role === 'linked');
 </script>
 
 {#if !demoMode && !account.known}
   <div class="center muted"><span class="spin"></span></div>
 {:else if !demoMode && !account.user}
-  <SignIn level="file" title="DriveShare" qr>
-    <p class="muted">Your Google Drive, shared on your terms. Capped upload links, a Finder for your whole Drive, and a fast viewer.</p>
-    <p class="small faint">Private: only the owner and the accounts linked to a share can sign in.</p>
+  <SignIn level="none" title="DriveShare" qr>
+    <p class="muted">Folders of a Google Drive, shared on your terms: a Finder, a fast viewer and the TV app. What is shared with you here never shows up in your own Google Drive.</p>
+    <p class="small faint">Invite only: sign in with the Google account something was shared with.</p>
   </SignIn>
-{:else if !allowed}
-  <div class="center muted">This account cannot use this DriveShare.</div>
+{:else if grantId && !grant}
+  {#if grants.withMe === null && !grants.error}
+    <div class="center muted"><span class="spin"></span></div>
+  {:else}
+    <div class="center stack" style="gap:1rem;text-align:center">
+      <p>This folder is not shared with {account.user?.email} (any more).</p>
+      <div><button class="primary" onclick={() => nav('/', false, true)}>Shared folders</button></div>
+    </div>
+  {/if}
 {:else if profiles.needsPick}
   <ProfilePicker />
 {:else if kept && gate?.key !== gateKey}
@@ -77,7 +89,7 @@
   <TvBrowse place={drive?.[1] ?? ''} />
 {:else}
   <TopBar tabs />
-  {#if router.path.startsWith('/tv-profiles')}
+  {#if rest.startsWith('/tv-profiles')}
     <main class="page" style="max-width:62rem;margin:0 auto;padding:1.4rem 1.2rem 3rem"><ProfilesEditor /></main>
   {:else if drive}
     <MyDrive folderId={drive[1] ?? ''} />

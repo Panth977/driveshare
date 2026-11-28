@@ -11,38 +11,23 @@
 <div class="center">
   <div class="signin" class:wide={qr && showQr}>
     <div class="glow"></div>
-    {#if account.needsFull !== null}
-      <div class="stack" style="text-align:center">
-        <img src="/icon.svg" alt="" class="logo" />
-        <h1>One more step</h1>
-        <p class="muted">{account.needsFull || 'Your account'} is linked to a DriveShare folder. To move the files you put there into the owner's Drive, DriveShare needs access to your Google Drive. You also get the Finder and viewer for your own Drive.</p>
-        <ol class="small muted" style="text-align:left; line-height:1.7">
-          <li>If Google says it hasn't verified this app: <b>Advanced</b> › <b>Go to driveshare-p977.web.app</b>.</li>
-          <li>Tick <b>See, edit, create and delete all of your Google Drive files</b>.</li>
-          <li><b>Continue</b>.</li>
-        </ol>
-        <p class="small muted">It only touches files you put inside folders you were invited to.</p>
-        <div><button class="primary big" disabled={account.busy} onclick={() => account.grantFull()}>{account.busy ? 'Waiting for Google…' : 'Allow Drive access'}</button></div>
+    <div class="head">
+      <img src="/icon.svg" alt="" class="logo" />
+      <h1>{title}</h1>
+      {@render children?.()}
+    </div>
+    {#if qr && showQr}
+      <TvLogin />
+      {#if !inTvApp}<div class="or"><span>or</span></div>{/if}
+      <div class="row" style="justify-content:center" class:hidden={inTvApp}>
+        <button class="big" disabled={account.busy} onclick={() => account.signIn(level)}><img src="/google.svg" alt="" class="g" />{account.busy ? 'Signing in…' : 'Sign in with Google on this screen'}</button>
+        {#if !tv.on}<button class="ghost" onclick={() => (showQr = false)}>Hide QR code</button>{/if}
       </div>
     {:else}
-      <div class="head">
-        <img src="/icon.svg" alt="" class="logo" />
-        <h1>{title}</h1>
-        {@render children?.()}
+      <div class="stack" style="justify-items:center">
+        <button class="big gbtn" disabled={account.busy} onclick={() => account.signIn(level)}><img src="/google.svg" alt="" class="g" />{account.busy ? 'Signing in…' : 'Sign in with Google'}</button>
+        {#if qr}<button class="ghost" onclick={() => (showQr = true)}>On a TV? Sign in with your phone</button>{/if}
       </div>
-      {#if qr && showQr}
-        <TvLogin />
-        {#if !inTvApp}<div class="or"><span>or</span></div>{/if}
-        <div class="row" style="justify-content:center" class:hidden={inTvApp}>
-          <button class="big" disabled={account.busy} onclick={() => account.signIn(level)}><img src="/google.svg" alt="" class="g" />{account.busy ? 'Signing in…' : 'Sign in with Google on this screen'}</button>
-          {#if !tv.on}<button class="ghost" onclick={() => (showQr = false)}>Hide QR code</button>{/if}
-        </div>
-      {:else}
-        <div class="stack" style="justify-items:center">
-          <button class="big gbtn" disabled={account.busy} onclick={() => account.signIn(level)}><img src="/google.svg" alt="" class="g" />{account.busy ? 'Signing in…' : 'Sign in with Google'}</button>
-          {#if qr}<button class="ghost" onclick={() => (showQr = true)}>On a TV? Sign in with your phone</button>{/if}
-        </div>
-      {/if}
     {/if}
     {#if account.error}<p class="error" style="text-align:center">{account.error}</p>{/if}
   </div>

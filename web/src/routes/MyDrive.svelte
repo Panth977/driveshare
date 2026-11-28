@@ -13,7 +13,8 @@
   import { editable, isBack, tv } from '../lib/tv.svelte.ts';
   import { turnCss, ago, bytesOf, daysLeft, DELETE_DAYS, driveLink, duration, failText, isFolder, isMedia, kindOf, thumb, type DFile } from '../lib/gdrive.ts';
   import { children as cacheChildren, remember } from '../lib/listcache.ts';
-  import { linked } from '../lib/linked.svelte.ts';
+  import { grants, roleHint, roleLabel } from '../lib/grants.svelte.ts';
+  import GrantDialog from '../components/drive/GrantDialog.svelte';
   import FileIcon from '../components/drive/FileIcon.svelte';
   import Menu, { type MenuItem } from '../components/drive/Menu.svelte';
   import Prompt from '../components/drive/Prompt.svelte';
@@ -55,6 +56,17 @@
   let colLists = $state<Record<string, DFile[]>>({});
 
   $effect(() => { void mydrive.start(); });
+
+  // In a folder shared with you (mydrive.grant), what you may do depends on your role there.
+  const inShare = $derived(!!mydrive.grant);
+  const canUp = $derived(mydrive.can('upload'));
+  const canEdit = $derived(mydrive.can('edit'));
+  const canBin = $derived(mydrive.can('bin'));
+  /** Share links (Drive's "anyone with the link"), Send to TV, Open in Google Drive: your own Drive only. */
+  const ownOnly = $derived(!inShare);
+  /** Sharing a folder inside DriveShare (a grant): folders of your own Drive. */
+  let granting = $state<DFile | null>(null);
+  const deny = (what: string) => toast.show(`As a ${mydrive.grant?.role ?? 'viewer'} here you cannot ${what}.`);
 
   const virtual = $derived(VIRTUAL[folderId] ? folderId : '');
   const current = $derived(virtual ? '' : folderId || mydrive.rootId);
@@ -151,7 +163,7 @@
   const here = $derived(current ? sizes.of(current) : undefined);
   const maxSize = $derived(shown ? Math.max(1, ...shown.map(sizeOf)) : 1);
   const sel = $derived(shown?.find((f) => f.id === selected));
-  const title = $derived(virtual ? VIRTUAL[virtual]! : path.at(-1)?.id === mydrive.rootId ? 'My Drive' : (path.at(-1)?.name ?? ''));
+  const title = $derived(virtual ? VIRTUAL[virtual]! : path.at(-1)?.id === mydrive.rootId ? mydrive.rootName : (path.at(-1)?.name ?? ''));
 
   function setSort(k: SortKey) {
     recentSorted = true;
@@ -189,12 +201,14 @@
     });
   }
   function star(f: DFile) {
+    if (!canEdit) return deny('star files');
     const to = !(items?.find((x) => x.id === f.id)?.starred ?? f.starred);
     const set = (v: boolean) => { if (items) items = items.map((x) => (x.id === f.id ? { ...x, starred: v } : x)); };
     set(to);
     void activity.run(to ? 'Star' : 'Remove star', () => drive!.update(f.id, { starred: to }), () => set(!to));
   }
   function rename(f: DFile) {
+    if (!canEdit) return deny('rename');
     prompt = { title: 'Rename', label: 'Name', value: f.name, ok: 'Rename', run: async (name) => {
       prompt = null;
       if (!name || name === f.name) return;
@@ -206,6 +220,7 @@
   }
   function newFolder() {
     if (!current) return;
+    if (!canUp) return deny('add folders');
     prompt = { title: 'New folder', label: 'Name', value: 'Untitled folder', ok: 'Create', run: async (name) => {
       prompt = null;
       if (!name) return;
@@ -218,6 +233,7 @@
     } };
   }
   function askTrash(f: DFile) {
+    if (!canBin) return deny('delete');
     const t = isFolder(f) ? folderTotals(f) : undefined;
     const keep = `It disappears from DriveShare but stays in Google Drive for ${DELETE_DAYS} days (restore it from Deleted), then goes to Drive's bin.`;
     prompt = { title: `Delete “${f.name}”?`, ok: 'Delete', danger: true,
@@ -244,13 +260,13 @@
     const list: MenuItem[] = [
       { label: folder ? 'Open' : 'Open in viewer', key: '↵', run: () => open(f) },
       ...(folder ? [{ label: 'Preview all, one by one', key: 'Space', run: () => preview(f) }] : []),
-      { label: folder ? 'Show on TV, one by one' : 'Show on TV', run: () => void tvSend(f) },
-      { label: 'Share link…', key: 'S', run: () => (sharing = f), sep: true },
-      { label: f.starred ? 'Remove star' : 'Star', key: '*', run: () => void star(f) },
-      { label: 'Rename…', key: 'F2', run: () => rename(f) },
-      ...(folder ? [{ label: 'Upload a folder into this…', run: () => { uploadTarget = f.id; void uploadFolder(); } }, { label: 'Sync a local folder into this…', run: () => void syncFolder({ id: f.id, name: f.name }) }] : []),
-      { label: 'Open in Google Drive', run: () => window.open(driveLink(f), '_blank', 'noopener'), sep: true },
-      { label: 'Delete…', key: 'Del', danger: true, run: () => askTrash(f), sep: true },
+      ...(ownOnly ? [{ label: folder ? 'Show on TV, one by one' : 'Show on TV', run: () => void tvSend(f) }] : []),
+      ...(ownOnly && folder ? [{ label: 'Share in DriveShare…', run: () => (granting = f), sep: true }] : []),
+      ...(ownOnly ? [{ label: 'Share link…', key: 'S', run: () => (sharing = f), sep: !folder }] : []),
+      ...(canEdit ? [{ label: f.starred ? 'Remove star' : 'Star', key: '*', run: () => void star(f), sep: !ownOnly }, { label: 'Rename…', key: 'F2', run: () => rename(f) }] : []),
+      ...(folder && canUp ? [{ label: 'Upload a folder into this…', run: () => { uploadTarget = f.id; void uploadFolder(); } }, { label: 'Sync a local folder into this…', run: () => void syncFolder({ id: f.id, name: f.name }) }] : []),
+      ...(ownOnly ? [{ label: 'Open in Google Drive', run: () => window.open(driveLink(f), '_blank', 'noopener'), sep: true }] : []),
+      ...(canBin ? [{ label: 'Delete…', key: 'Del', danger: true, run: () => askTrash(f), sep: true }] : []),
     ];
     menu = { x, y, items: list };
   }
@@ -262,11 +278,13 @@
     if (!current) return;
     e.preventDefault();
     menu = { x: e.clientX, y: e.clientY, items: [
-      { label: 'New folder…', run: newFolder },
-      { label: 'Upload files…', run: () => { uploadTarget = current; filesInput?.click(); } },
-      { label: 'Upload a folder…', run: () => void uploadFolder() },
-      { label: 'Sync a local folder into here…', run: () => void syncFolder() },
-      { label: 'Preview everything here', run: () => preview(current), sep: true },
+      ...(canUp ? [
+        { label: 'New folder…', run: newFolder },
+        { label: 'Upload files…', run: () => { uploadTarget = current; filesInput?.click(); } },
+        { label: 'Upload a folder…', run: () => void uploadFolder() },
+        { label: 'Sync a local folder into here…', run: () => void syncFolder() },
+      ] : []),
+      { label: 'Preview everything here', run: () => preview(current), sep: canUp },
       { label: 'Refresh', run: () => void refresh(true) },
     ] };
   }
@@ -284,6 +302,7 @@
   function allowed(): boolean {
     if (!drive) return false;
     if (drive.demo) { toast.show('Uploads are off in the demo.'); return false; }
+    if (!canUp) { deny('upload'); return false; }
     if (transfers.busy) toast.show('Another upload or sync is running; this one starts after it.');
     return true;
   }
@@ -365,7 +384,7 @@
       case 'Delete': if (f && virtual !== 'deleted') askTrash(f); break;
       case 'Backspace': if (e.metaKey && f) askTrash(f); else if (path.length > 1) nav(`/drive/${path.at(-2)!.id}`); else handled = false; break;
       case 'F2': if (f) rename(f); break;
-      case 's': case 'S': if (f && !e.metaKey) sharing = f; else handled = false; break;
+      case 's': case 'S': if (f && !e.metaKey && ownOnly) sharing = f; else handled = false; break;
       case '*': if (f) void star(f); break;
       case 'ContextMenu': case 'm': if (f) menuAt(f, document.querySelector(`[data-id="${CSS.escape(f.id)}"]`)); break;
       case 'Home': handled = go(0); break;
@@ -414,9 +433,9 @@
 {#if mydrive.state === 'needs-full'}
   <div class="center">
     <div class="card narrow stack" style="text-align:center; padding:2.2rem">
-      <h2>Allow DriveShare to see your whole Drive</h2>
-      <p class="muted">My Drive shows every folder with its real size, lets you upload whole folders and preview, comment and share files. That needs full Drive access. Everything happens between this browser and Google.</p>
-      <div><button class="primary" disabled={account.busy} onclick={async () => { if (await account.signIn('full')) { mydrive.reset(); void mydrive.start(); } }}>{account.busy ? 'Waiting for Google…' : 'Allow full Drive access'}</button></div>
+      <h2>Connect your Google Drive</h2>
+      <p class="muted">Optional: folders shared with you work without it. My Drive shows every folder of your own Drive with its real size, lets you upload whole folders, preview, comment, and share folders with others. That needs full Drive access. Everything happens between this browser and Google.</p>
+      <div><button class="primary" disabled={account.busy} onclick={async () => { if (await account.signIn('full')) { mydrive.reset(); void mydrive.start(); } }}>{account.busy ? 'Waiting for Google…' : 'Connect my Drive'}</button></div>
       {#if account.error}<p class="error">{account.error}</p>{/if}
     </div>
   </div>
@@ -427,31 +446,44 @@
 {:else}
   <div class="finder" class:tvm={tv.on}>
     <aside class="side">
+      {#if inShare}
+        <div class="sharedhead">
+          <div class="tiny muted">Shared by {mydrive.grant?.ownerName || mydrive.grant?.ownerEmail}</div>
+          <div class="small"><b>{roleLabel(mydrive.grant!.role)}</b> <span class="muted">· {roleHint(mydrive.grant!.role)}</span></div>
+          {#if mydrive.grant!.role === 'admin' && mydrive.grant!.capBytes}
+            <div class="tiny muted num">{formatBytes(mydrive.grant!.usedBytes)} of {formatBytes(mydrive.grant!.capBytes)} added</div>
+            <div class="bar"><div class="used" style:width="{Math.min(100, (mydrive.grant!.usedBytes / mydrive.grant!.capBytes) * 100)}%"></div></div>
+          {/if}
+        </div>
+      {:else}
       <form class="searchbox" onsubmit={search}>
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
         <input placeholder="Search Drive" bind:value={q} aria-label="Search Drive" />
       </form>
+      {/if}
       <nav class="places">
-        <button class:on={!virtual && current === mydrive.rootId} onclick={() => nav('/drive')}><FileIcon file={{ mimeType: 'application/vnd.google-apps.folder', name: '' }} size={1.05} />My Drive</button>
+        <button class:on={!virtual && current === mydrive.rootId} onclick={() => nav('/drive')}><FileIcon file={{ mimeType: 'application/vnd.google-apps.folder', name: '' }} size={1.05} />{mydrive.rootName}</button>
+        {#if !inShare}
         <button class:on={virtual === 'recent'} onclick={() => nav('/drive/recent')}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Recent</button>
         <button class:on={virtual === 'shared'} onclick={() => nav('/drive/shared')}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><circle cx="17" cy="9" r="2.4"/><path d="M16 14c2.6 0 4.4 1.6 5 4.4"/></svg>Shared with me</button>
         <button class:on={virtual === 'starred'} onclick={() => nav('/drive/starred')}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9z"/></svg>Starred</button>
         <button class:on={virtual === 'deleted'} onclick={() => nav('/drive/deleted')}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>Deleted</button>
+        {/if}
       </nav>
 
-      {#if linked.list?.length}
+      {#if grants.withMe?.length}
         <div class="sect">
-          <div class="label">Linked to you</div>
-          {#each linked.list as l (l.folderId)}
-            <button class="big" class:on={current === l.folderId} onclick={() => nav(`/drive/${l.folderId}`)} title={`From ${l.ownerEmail}`}>
-              <span class="ellipsis grow">{l.name}</span><span class="tiny muted num">{formatBytes(Math.max(0, l.capBytes - l.usedBytes))} left</span>
-              <span class="mini"><span style:width="{Math.min(100, (l.usedBytes / Math.max(1, l.capBytes)) * 100)}%"></span></span>
+          <div class="label">Shared with you</div>
+          {#each grants.withMe as g (g.id)}
+            <button class="big" class:on={mydrive.grant?.id === g.id} onclick={() => nav(`/g/${g.id}/drive`, false, true)} title={`From ${g.ownerEmail} · ${roleLabel(g.role)}`}>
+              <span class="ellipsis grow">{g.folderName}</span><span class="tiny muted">{roleLabel(g.role)}</span>
             </button>
           {/each}
+          {#if inShare && account.driveConnected !== false}<button class="big" onclick={() => nav('/drive', false, true)}><span class="ellipsis grow">My Drive</span></button>{/if}
         </div>
       {/if}
 
-      {#if rootKids.length}
+      {#if !inShare && rootKids.length}
         <div class="sect">
           <div class="label">Biggest folders</div>
           {#each rootKids as { f, t } (f.id)}
@@ -463,6 +495,7 @@
         </div>
       {/if}
 
+      {#if !inShare}
       <div class="storage">
         <div class="row spread small"><span>Storage</span><span class="muted num">{qLimit ? `${Math.round((qUsed / qLimit) * 100)}%` : ''}</span></div>
         <div class="bar"><div class="used" style:width="{qLimit ? Math.min(100, (qUsed / qLimit) * 100) : 0}%"></div></div>
@@ -473,11 +506,12 @@
           {:else}{sizes.count.toLocaleString()} items indexed · <button class="link tiny" onclick={() => void sizes.rebuild()}>Re-measure</button>{/if}
         </div>
       </div>
+      {/if}
     </aside>
 
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <section class="main" class:over
-      ondragover={(e) => { if (current) { e.preventDefault(); over = true; } }}
+      ondragover={(e) => { if (current && canUp) { e.preventDefault(); over = true; } }}
       ondragleave={(e) => { if (e.currentTarget === e.target) over = false; }}
       ondrop={drop}
       oncontextmenu={backgroundMenu}>
@@ -488,7 +522,7 @@
           {:else}
             {#each path as p, i (p.id)}
               {#if i}<span class="sep">›</span>{/if}
-              <button class="crumb" class:last={i === path.length - 1} onclick={() => nav(p.id === mydrive.rootId ? '/drive' : `/drive/${p.id}`)}>{p.id === mydrive.rootId ? 'My Drive' : p.name}</button>
+              <button class="crumb" class:last={i === path.length - 1} onclick={() => nav(p.id === mydrive.rootId ? '/drive' : `/drive/${p.id}`)}>{p.id === mydrive.rootId ? mydrive.rootName : p.name}</button>
             {/each}
           {/if}
         </div>
@@ -500,12 +534,15 @@
         </div>
         {#if current}
           <button class="ghost" onclick={() => preview(current)} title="Preview everything here, one by one"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>Preview</button>
+          {#if !inShare && current !== mydrive.rootId}<button class="ghost" onclick={() => { granting = path.at(-1) ?? null; }} title="Share this folder with someone, inside DriveShare only">Share…</button>{/if}
+          {#if canUp}
           <button class="ghost" onclick={newFolder}>New folder</button>
           <button onclick={() => void syncFolder()} title="Pick a folder on this computer: whatever is missing here gets uploaded">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4"/></svg>Sync folder</button>
           <button class="primary" onclick={() => void uploadFolder()}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 19V5M5 12l7-7 7 7"/></svg>Upload folder</button>
           <button class="ghost" onclick={() => filesInput?.click()}>Files</button>
+          {/if}
         {/if}
       </header>
 
@@ -524,7 +561,7 @@
         <div class="empty">
           <FileIcon file={{ mimeType: 'application/vnd.google-apps.folder', name: '' }} size={4} />
           <p class="muted">{virtual === 'search' ? (q ? 'Nothing matches.' : 'Type to search your Drive.') : virtual === 'deleted' ? `Nothing deleted. Deleted files wait here ${DELETE_DAYS} days, then go to Google Drive's bin.` : 'This folder is empty.'}</p>
-          {#if current}<p class="small faint">Drop files or a whole folder here to upload.</p>{/if}
+          {#if current && canUp}<p class="small faint">Drop files or a whole folder here to upload.</p>{/if}
         </div>
       {:else if view === 'list'}
         <div class="list" bind:this={listEl} role="grid" aria-label={title}>
@@ -618,7 +655,8 @@
               </dl>
               <div class="row">
                 <button class="primary small" onclick={() => (isFolder(sel!) ? preview(sel!) : open(sel!))}>{isFolder(sel) ? 'Preview all' : 'Open'}</button>
-                <button class="small" onclick={() => (sharing = sel!)}>Share link</button>
+                {#if ownOnly}<button class="small" onclick={() => (sharing = sel!)}>Share link</button>{/if}
+                {#if ownOnly && isFolder(sel)}<button class="small" onclick={() => (granting = sel!)}>Share in DriveShare</button>{/if}
               </div>
             </div>
           {/if}
@@ -645,6 +683,7 @@
 
 {#if menu}<Menu x={menu.x} y={menu.y} items={menu.items} onclose={() => { menu = null; focusSel(); }} />{/if}
 {#if prompt}<Prompt title={prompt.title} label={prompt.label} value={prompt.value} ok={prompt.ok} danger={prompt.danger} text={prompt.text} onok={prompt.run} oncancel={() => { prompt = null; focusSel(); }} />{/if}
+{#if granting}<GrantDialog folder={granting} onclose={() => { granting = null; focusSel(); }} />{/if}
 {#if sharing && drive}<ShareDialog {drive} file={sharing} onclose={() => { sharing = null; focusSel(); }} />{/if}
 <UploadPanel />
 <Toast />
@@ -667,6 +706,9 @@
   .sect .big .mini { grid-column: 1 / -1; }
   .mini { display: block; height: 3px; border-radius: 9px; background: var(--raise); overflow: hidden; }
   .mini > span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 9px; }
+  .sharedhead { display: grid; gap: 0.35rem; padding: 0.8rem 0.9rem; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+  .sharedhead .bar { height: 5px; border-radius: 99px; background: var(--bg-2); overflow: hidden; }
+  .sharedhead .used { height: 100%; background: var(--accent); }
   .storage { margin-top: auto; display: grid; gap: 0.45rem; padding: 0.9rem; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
   .idx { line-height: 1.5; }
 

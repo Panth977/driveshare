@@ -8,23 +8,28 @@ through the link lands in your Drive and counts against your storage only.
 
 Two ways in:
 
-| | Upload link | Linked accounts |
+| | Shared folder (grant) | Upload link |
 |---|---|---|
-| Who | anyone with the link (optional password) | Google accounts you name |
-| How | a web page: drop files, they stream from the browser straight to Google | they drop files into the shared folder from Google Drive itself (web, phone, desktop) |
-| Whose storage | yours from the first byte | theirs for a few minutes, then yours: a scheduled job hands each file over to you |
-| Needs | nothing | they sign in once at `/link` and allow Drive access |
+| Who | Google accounts you name, as **viewer** or **admin** | anyone with the link (optional password) |
+| Where | inside DriveShare only: nothing changes in Google Drive, nothing shows up in their own Drive | a web page: drop files, they stream from the browser straight to Google |
+| Can | viewer: look, download, rename, rotate, star, comment · admin: also upload, new folders, move, delete | upload only |
+| Whose storage | yours from the first byte (optional cap per admin) | yours from the first byte, up to the link's cap |
+| Needs | they sign in to DriveShare with that Google account (no Drive access asked) | nothing |
 
-The cap counts everything in the folder. Uploads that would go over it are refused; files from linked
-accounts that would go over it stay with their sender.
+Shared folders are served by a small gateway (a Cloudflare Worker, `gateway/`) that works on the folder
+with **your** stored credentials and checks every request against the person's role and the folder: their
+browser never gets your Google token. Signing in is invite only: your account, and accounts something was
+shared with.
 
 ## The app
 
-The owner and every linked account get it, each on their own Drive (linked accounts also see the
-folders they are linked to; only the owner makes upload shares). Three tabs, made for a laptop and for a TV browser (TV mode: bigger interface, D-pad navigation; on by
+Everyone who signs in gets the folders shared with them; connecting your own Drive (optional, one more
+Google consent) adds My Drive, sharing your folders and upload links. Three tabs, made for a laptop and for a TV browser (TV mode: bigger interface, D-pad navigation; on by
 default in TV browsers, a toggle in the top bar elsewhere).
 
-- **Shares**: the capped upload links above, plus everything in your Drive shared "anyone with the link".
+- **Shared**: folders shared with you (open one: the same Finder, viewer and TV app, limited to your
+  role), folders you shared (Manage: people, roles, caps, copy their link), upload links, and everything in
+  your Drive shared "anyone with the link". Share a folder from My Drive: right-click › *Share in DriveShare*.
 - **My Drive**: a Finder for your whole Drive. List, grid and column views; every folder shows its real
   size and how many files and folders it holds; right-click (or hold OK on a remote) for open, preview,
   share link, star, rename, upload into, move to bin. Drop files or whole folders to upload them.
@@ -78,7 +83,7 @@ the owner's secret or the cap:
 |---|---|
 | Owner app (any number of reloads, tabs, folders) | `driveAccess` once an hour (the token is kept in the browser until it expires) |
 | Upload link, N files | `shareInfo` once, then about N/8 `startUploads` and N/20 `finishUploads` (12 files: 5 calls) |
-| Linked accounts | the `sweep` schedule, one query per tick when no share has linked accounts |
+| Shared folder, per person | `gatewayGrant` (from the gateway) about every five minutes while they use it; bytes go through Cloudflare (no egress fee), not functions |
 
 The browser caches the rest: folder listings (IndexedDB, refreshed in the background), the size index
 (IndexedDB + Drive's change feed), thumbnails and original pictures (the media service worker's caches,
@@ -93,13 +98,17 @@ shared with them is still theirs. Google lets only the current owner offer a fil
 - **Upload link**: the backend opens a [resumable upload](https://developers.google.com/drive/api/guides/manage-uploads#resumable)
   in your Drive with your token, and gives the browser only the session URL. The browser sends the bytes
   straight to Google; they never touch our servers. You own the file from the start.
-- **Linked accounts**: with the linked account's token, the sweep offers each new file in the folder to
-  you; with yours, it accepts. Runs every 5 minutes (or "Move now").
+- **Shared folders**: nobody else's account touches the files. The gateway (`gateway/src/index.js`)
+  forwards the few Drive calls the app makes (list a folder, read, stream with Range, rename, label,
+  comment, start uploads) with your token, after checking the grant, the role and that the file is inside
+  the shared folder (parent walk, cached). Big uploads go from their browser straight to Google through a
+  resumable session the gateway opens. Files they add get the label `dsGrant` (for the cap's recount).
 
 ## Cost
 
-Bytes never pass through Cloud Functions. An upload is two small function calls (start, finish); the
-sweep is one call per tick and reads nothing when no share has linked accounts. 100 people uploading
+Bytes never pass through Cloud Functions. An upload is two small function calls (start, finish); a
+shared folder costs one `gatewayGrant` call per person per five minutes of use. The gateway runs on
+Cloudflare Workers' free tier (100k requests a day). 100 people uploading
 stays inside the Firebase free tier for functions; you pay for nothing but your Drive plan.
 
 ## Stack
@@ -112,13 +121,16 @@ stays inside the Firebase free tier for functions; you pay for nothing but your 
 backend/
   deployment.ts          ← the one file that names YOUR deployment (project, OAuth client)
   shared.ts              constants + pure helpers (web and functions)
-  icebase/schema.ts      collections: users, shares, uploads, transfers
+  icebase/schema.ts      collections: users, shares, uploads, grants
   icebase/api.ts         the callable API
   icebase/rules/         Firestore rules (clients read only; every write is a function)
-  functions/src/         index.ts (functions), drive.ts (Drive REST), sweep.ts (hand-over)
+  functions/src/         index.ts (functions), drive.ts (Drive REST)
+  scripts/migrate-grants.mjs  one-off: old linked accounts → grants
+gateway/                 Cloudflare Worker for shared folders (src/policy.js: what each role may do)
 web/src/
-  routes/Home.svelte     owner app: tabs   (/, /drive, /view)
-  routes/Shares.svelte   upload shares + shared links
+  routes/Home.svelte     the app: tabs     (/, /drive, /view; a shared folder: /g/<grant>/drive, /g/<grant>/view)
+  routes/Shares.svelte   Shared tab: shared with you, you shared, upload links, shared links
+  lib/grants.svelte.ts   grants (shared folders) + what each role may do
   routes/MyDrive.svelte  the Finder        (/drive/<folder>)
   routes/Viewer.svelte   one-by-one viewer (/view/<folder>/<file>)
   routes/TvApprove.svelte  phone side of TV sign-in (/tv#<id>.<secret>)
@@ -126,8 +138,7 @@ web/src/
   lib/sizes.svelte.ts    folder sizes (full listing + change feed, IndexedDB)
   lib/uploader.svelte.ts resumable folder uploads
   routes/Upload.svelte   upload page       (/s/<share>#<key>)
-  routes/Link.svelte     linked accounts   (/link)
-test/                    vitest: sweep against an in-memory Drive, helpers
+test/                    vitest: gateway policy, helpers
 ```
 
 ## Deploy your own
@@ -140,8 +151,7 @@ usage here stays in the free tier).
 2. **OAuth client.** Cloud console › Google Auth Platform:
    - Branding: app name, support email.
    - Audience: External. Add yourself as a test user, or publish the app (see below).
-   - Data access: add the scopes `openid`, `email`, `profile`, `.../auth/drive.file` and, if you will use
-     linked accounts, `.../auth/drive`.
+   - Data access: add the scopes `openid`, `email`, `profile`, `.../auth/drive.file` and `.../auth/drive`.
    - Clients › New client › Web application. Authorised JavaScript origins: `https://<project>.web.app`,
      `https://<project>.firebaseapp.com`, `http://localhost:5191`. Redirect URIs: the same three with
      `/auth/callback`.
@@ -154,19 +164,23 @@ usage here stays in the free tier).
    npx firebase login
    GOOGLE_CLIENT_SECRET='<client secret>' npm run setup
    ```
-   This stores `GOOGLE_CLIENT_SECRET` and a random `TOKEN_KEY` (encrypts refresh tokens) in Secret Manager.
+   This stores `GOOGLE_CLIENT_SECRET`, a random `TOKEN_KEY` (encrypts refresh tokens) and a random
+   `GATEWAY_KEY` in Secret Manager, and prints the command that gives the gateway the same key.
 6. **Custom tokens.** Firebase Auth must be on (Console › Authentication › Get started) and the functions'
    service account must be able to sign tokens:
    ```sh
    SA=<project-number>-compute@developer.gserviceaccount.com
    gcloud iam service-accounts add-iam-policy-binding $SA --member=serviceAccount:$SA --role=roles/iam.serviceAccountTokenCreator
    ```
-7. **Deploy.** `npm run deploy` (rules + indexes, functions, web). Open `https://<project>.web.app`.
+7. **Gateway.** `cd gateway`, set `FUNCTIONS_URL` and `ORIGINS` in `wrangler.toml`, `npx wrangler deploy`,
+   then `npx wrangler secret put GATEWAY_KEY` (the value setup printed). Put its URL in
+   `backend/deployment.ts` › `gatewayUrl`.
+8. **Deploy.** `npm run deploy` (rules + indexes, functions, web). Open `https://<project>.web.app`.
 
 **Testing vs production.** While the OAuth app is in *Testing*, Google expires refresh tokens after
 7 days: links stop working until you sign in again. Publish the app (Audience › Publish) to avoid that.
 Unverified apps show a warning screen and are limited to 100 users, which is fine for a personal
-deployment. `drive` (full) is a restricted scope; you only need it for linked accounts.
+deployment. `drive` (full) is a restricted scope; it is asked only when someone connects their own Drive.
 
 ## Develop
 

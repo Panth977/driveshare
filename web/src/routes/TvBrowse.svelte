@@ -11,7 +11,7 @@
   import { account } from '../lib/account.svelte.ts';
   import { mydrive } from '../lib/mydrive.svelte.ts';
   import { sizes } from '../lib/sizes.svelte.ts';
-  import { linked } from '../lib/linked.svelte.ts';
+  import { grants } from '../lib/grants.svelte.ts';
   import { nav } from '../lib/router.svelte.ts';
   import { toast } from '../lib/toast.svelte.ts';
   import { isBack, tv, inTvApp } from '../lib/tv.svelte.ts';
@@ -38,8 +38,11 @@
   const VIRTUAL = new Set(['recent', 'starred', 'shared']);
   // A profile kept to some folders: its home is those folders, and the places bar lists them.
   const allowed = $derived(profiles.folders);
-  const places = $derived(allowed ? [{ id: '', label: 'Home' }, ...allowed.map((f) => ({ id: f.id, label: f.name }))] : PLACES);
-  const linkedShown = $derived(allowed ? [] : (linked.list ?? []));
+  // In a folder shared with you: that folder is home; your own places (if any) are one step away.
+  const inShare = $derived(!!mydrive.grant);
+  const places = $derived(allowed ? [{ id: '', label: 'Home' }, ...allowed.map((f) => ({ id: f.id, label: f.name }))] : inShare ? [{ id: '', label: mydrive.rootName }] : PLACES);
+  /** Folders shared with you: always on the bar (a profile kept to folders sees only its own list). */
+  const sharedShown = $derived(allowed ? [] : (grants.withMe ?? []).filter((g) => g.id !== mydrive.grant?.id));
   const restrictedHome = $derived(!!allowed && !place);
 
   let items = $state<DFile[] | null>(null);
@@ -138,7 +141,7 @@
       else if (virtual === 'starred') { folder = null; items = await d.query('starred = true and trashed = false', { orderBy: 'folder,name_natural' }); }
       else if (virtual === 'shared') { folder = null; items = await d.query('sharedWithMe = true and trashed = false', { orderBy: 'folder,modifiedTime desc', max: 300 }); }
       else if (folderId) {
-        folder = folderId === mydrive.rootId ? { id: folderId, name: 'My Drive', mimeType: 'application/vnd.google-apps.folder' } : (folderMeta.get(folderId) ?? (await d.get(folderId).catch(() => null)));
+        folder = folderId === mydrive.rootId ? { id: folderId, name: mydrive.rootName, mimeType: 'application/vnd.google-apps.folder' } : (folderMeta.get(folderId) ?? (await d.get(folderId).catch(() => null)));
         if (folder) folderMeta.set(folderId, folder);
         if (quick) { await tick(); restoreFocus(); }
         items = sortTv(await cachedChildren(d, folderId, (l) => { if (place === (folderId === mydrive.rootId ? '' : folderId)) items = sortTv(l); }));
@@ -273,9 +276,10 @@
       {#each places as p}
         <button class:on={allowed ? p.id === place : (p.id === '' && !virtual && (!place || place === mydrive.rootId)) || p.id === virtual} onclick={() => nav(p.id ? `/drive/${p.id}` : '/drive')}>{p.label}</button>
       {/each}
-      {#each linkedShown as l (l.folderId)}
-        <button class:on={place === l.folderId} onclick={() => nav(`/drive/${l.folderId}`)}>{l.name}</button>
+      {#each sharedShown as g (g.id)}
+        <button onclick={() => nav(`/g/${g.id}/drive`, false, true)}>{g.folderName}</button>
       {/each}
+      {#if inShare && !allowed}<button onclick={() => nav('/drive', false, true)}>My Drive</button>{/if}
     </nav>
     <span class="grow"></span>
     <button class="refresh" class:new={updates.available} title="Refresh the app (stays on this page)" aria-label="Refresh the app" onclick={() => updates.refresh()}>⟳{#if updates.available}<span>Update ready</span>{/if}</button>
@@ -317,7 +321,7 @@
   {/if}
 
   {#if mydrive.state === 'needs-full'}
-    <div class="msg">Open DriveShare on your laptop once and allow full Drive access, then come back.</div>
+    <div class="msg">{grants.withMe?.length ? 'Pick a shared folder above.' : 'Nothing is shared with this account yet. To see your own Drive here, connect it once in DriveShare on your laptop.'}</div>
   {:else if error}
     <div class="msg error">{error}</div>
   {:else if !shown}

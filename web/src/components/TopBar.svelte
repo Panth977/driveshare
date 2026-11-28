@@ -6,21 +6,21 @@
   import { updates } from '../lib/update.svelte.ts';
   let { title = 'DriveShare', tabs = false }: { title?: string; tabs?: boolean } = $props();
   const TABS = [
-    { id: 'shares', label: 'Shares', to: '/' },
+    { id: 'shares', label: 'Shared', to: '/' },
     { id: 'drive', label: 'My Drive', to: '/drive' },
     { id: 'view', label: 'Viewer', to: '/view' },
     { id: 'tv', label: 'TV profiles', to: '/tv-profiles' },
   ];
-  const current = $derived(router.path.startsWith('/drive') ? 'drive' : router.path.startsWith('/view') ? 'view' : router.path.startsWith('/tv-profiles') ? 'tv' : 'shares');
+  const current = $derived(router.path.startsWith('/g/') ? 'shares' : router.path.startsWith('/drive') ? 'drive' : router.path.startsWith('/view') ? 'view' : router.path.startsWith('/tv-profiles') ? 'tv' : 'shares');
   let menu = $state(false);
 </script>
 
 <header class="topbar">
-  <a class="brand" href="/" onclick={(e) => { e.preventDefault(); nav('/'); }}><img src="/icon.svg" alt="" />{title}</a>
+  <a class="brand" href="/" onclick={(e) => { e.preventDefault(); nav('/', false, true); }}><img src="/icon.svg" alt="" />{title}</a>
   {#if tabs}
     <nav class="tabs" aria-label="Sections">
       {#each TABS as t}
-        <button class:on={current === t.id} aria-current={current === t.id ? 'page' : undefined} onclick={() => nav(t.to)}>{t.label}</button>
+        <button class:on={current === t.id} aria-current={current === t.id ? 'page' : undefined} onclick={() => nav(t.to, false, true)}>{t.label}</button>
       {/each}
     </nav>
   {/if}

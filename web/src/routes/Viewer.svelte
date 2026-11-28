@@ -144,7 +144,7 @@
       await tick();
       index = Math.max(0, list?.findIndex((f) => f.id === keep) ?? 0);
       if (folder && !VIRTUAL[folderId]) {
-        recents = [{ id: folder.id, name: folder.id === mydrive.rootId ? 'My Drive' : folder.name }, ...recents.filter((r) => r.id !== folder!.id)].slice(0, 8);
+        recents = [{ id: folder.id, name: folder.id === mydrive.rootId ? mydrive.rootName : folder.name }, ...recents.filter((r) => r.id !== folder!.id)].slice(0, 8);
         localStorage.setItem('ds.v.recent', JSON.stringify(recents));
         noteFolder(recents[0]!, list?.[index], deep);
       }
@@ -187,7 +187,7 @@
   $effect(() => {
     const c = cur, fo = folder;
     if (c && fo && folderId && !VIRTUAL[folderId] && fo.id === folderId) {
-      const t = setTimeout(() => noteFolder({ id: fo.id, name: fo.id === mydrive.rootId ? 'My Drive' : fo.name }, c, deep), 600);
+      const t = setTimeout(() => noteFolder({ id: fo.id, name: fo.id === mydrive.rootId ? mydrive.rootName : fo.name }, c, deep), 600);
       return () => clearTimeout(t);
     }
   });
@@ -384,6 +384,17 @@
   /** The picture as last saved here, so the next save does not download it again. */
   const lastSaved = new Map<string, Blob>();
   const ROTATABLE = /^image\/(jpeg|jpg|png|webp)$/;
+  /** Save the file to this device (in a shared folder there is no Google Drive page to open). */
+  async function saveCopy(f: DFile) {
+    if (!drive) return;
+    if (f.mimeType.startsWith('application/vnd.google-apps')) { say('Google Docs, Sheets and Slides cannot be downloaded from a shared folder.'); return; }
+    await activity.run(`Download ${f.name}`, async () => {
+      const url = URL.createObjectURL(await drive!.download(f));
+      const a = Object.assign(document.createElement('a'), { href: url, download: f.name });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    });
+  }
   async function rotate() {
     const f = cur;
     if (!f || !drive || !isImage(f)) return;
@@ -707,7 +718,7 @@
   <div class="viewer" class:hide={!chrome} class:withpanel={!!panel} style:--top="{chrome ? topH : 0}px" style:--bottom="{chrome && list && list.length > 1 ? stripH : 0}px">
     <header class="top" data-chrome bind:this={topEl} onfocusin={noteBar} bind:clientHeight={topH}>
       <button class="ghost" onclick={back} aria-label="Back">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 18l-6-6 6-6"/></svg>{folder?.id === mydrive.rootId ? 'My Drive' : (folder?.name ?? '')}
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 18l-6-6 6-6"/></svg>{folder?.id === mydrive.rootId ? mydrive.rootName : (folder?.name ?? '')}
       </button>
       <div class="ttl">
         <div class="ellipsis nm">{cur?.name ?? ''}{#if cur?.starred} <span class="star">★</span>{/if}</div>
@@ -725,10 +736,11 @@
         {/if}
         {#if profiles.can('edit')}<button class="ghost icon" title="Star (*)" aria-label="Star" onclick={star}>{cur?.starred ? '★' : '☆'}</button>{/if}
         <button class="ghost" title="Comment (C)" onclick={openComments}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12z"/></svg>Comment</button>
-        {#if !tv.on}<button class="ghost" class:live={follow.on} title="Show on the TV (it follows as you move)" aria-pressed={follow.on} onclick={toggleFollow}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>{follow.on ? 'On TV' : 'TV'}</button>{/if}
+        {#if !tv.on && !mydrive.grant}<button class="ghost" class:live={follow.on} title="Show on the TV (it follows as you move)" aria-pressed={follow.on} onclick={toggleFollow}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>{follow.on ? 'On TV' : 'TV'}</button>{/if}
         {#if profiles.can('share')}<button class="ghost" title="Share link (S)" onclick={share}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>Share</button>{/if}
         <button class="ghost icon" title="Details (I)" aria-label="Details" onclick={() => (panel = panel === 'info' ? '' : 'info')}>ⓘ</button>
-        {#if cur}<a class="btn ghost icon" title="Open in Google Drive" aria-label="Open in Google Drive" href={driveLink(cur)} target="_blank" rel="noopener">↗</a>{/if}
+        {#if cur && mydrive.grant}<button class="ghost icon" title="Download" aria-label="Download" onclick={() => void saveCopy(cur!)}>⤓</button>
+        {:else if cur}<a class="btn ghost icon" title="Open in Google Drive" aria-label="Open in Google Drive" href={driveLink(cur)} target="_blank" rel="noopener">↗</a>{/if}
         {#if profiles.can('bin')}<button class="ghost danger" title="Delete (Del): hidden here, kept in Drive 7 days" onclick={binCurrent}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>Delete</button>{/if}
       </div>
     </header>
@@ -763,7 +775,8 @@
                 {:else}
                   <p>This video's format ({cur.name.split('.').pop()?.toUpperCase()}) cannot play in a browser or on the TV, and it has no MP4 copy yet.</p>
                 {/if}
-                <a class="btn" href={driveLink(cur)} target="_blank" rel="noopener" onclick={(e) => e.stopPropagation()}>Open in Google Drive</a>
+                {#if mydrive.grant}<button class="btn" onclick={(e) => { e.stopPropagation(); void saveCopy(cur!); }}>Download</button>
+                {:else}<a class="btn" href={driveLink(cur)} target="_blank" rel="noopener" onclick={(e) => e.stopPropagation()}>Open in Google Drive</a>{/if}
               </div>
             {:else if videoGo}
               <div class="vhost" use:hostVideo={cur}></div>
@@ -779,13 +792,14 @@
             <div class="msg"><FileIcon file={cur} size={6} /><audio src={mydrive.drive.streamUrl(cur)} controls autoplay onclick={(e) => e.stopPropagation()}></audio></div>
           {:else if isPdf(cur) && full[cur.id]}
             <iframe class="doc" src={full[cur.id]} title={cur.name}></iframe>
-          {:else if cur.mimeType.startsWith('application/vnd.google-apps') || isPdf(cur) || cur.mimeType.startsWith('text/')}
+          {:else if !mydrive.grant && (cur.mimeType.startsWith('application/vnd.google-apps') || isPdf(cur) || cur.mimeType.startsWith('text/'))}
             <iframe class="doc" src={`https://drive.google.com/file/d/${cur.id}/preview`} title={cur.name} allow="autoplay"></iframe>
           {:else}
             <div class="msg">
               {#if thumb(cur, 900)}<img class="pic small-pic" src={thumb(cur, 900)} alt="" referrerpolicy="no-referrer" />{:else}<FileIcon file={cur} size={7} />{/if}
               <p class="muted">{cur.name}</p>
-              <a class="btn" href={driveLink(cur)} target="_blank" rel="noopener" onclick={(e) => e.stopPropagation()}>Open in Google Drive</a>
+              {#if mydrive.grant}<button class="btn" onclick={(e) => { e.stopPropagation(); void saveCopy(cur!); }}>Download</button>
+              {:else}<a class="btn" href={driveLink(cur)} target="_blank" rel="noopener" onclick={(e) => e.stopPropagation()}>Open in Google Drive</a>{/if}
             </div>
           {/if}
         {/key}
@@ -829,7 +843,8 @@
           </dl>
           <div class="row">
             {#if profiles.can('share')}<button class="small" onclick={share}>Share link</button>{/if}
-            <a class="btn small" href={driveLink(cur)} target="_blank" rel="noopener">Open in Drive</a>
+            {#if mydrive.grant}<button class="small" onclick={() => void saveCopy(cur!)}>Download</button>
+            {:else}<a class="btn small" href={driveLink(cur)} target="_blank" rel="noopener">Open in Drive</a>{/if}
           </div>
         {:else}
           <div class="comments">

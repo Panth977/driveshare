@@ -2,12 +2,13 @@
 
 /** Files this app creates (the share folders and everything uploaded through a link). */
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
-/** Whole Drive: only for linked accounts (to hand files over) and an owner who uses linked accounts (to accept them). */
+/** Whole Drive: for your own Drive in DriveShare (My Drive, sharing folders with others). */
 export const DRIVE_FULL_SCOPE = 'https://www.googleapis.com/auth/drive';
 export const BASE_SCOPES = ['openid', 'email', 'profile'];
 
-export type ScopeLevel = 'file' | 'full';
-export const scopesFor = (level: ScopeLevel): string[] => [...BASE_SCOPES, level === 'full' ? DRIVE_FULL_SCOPE : DRIVE_FILE_SCOPE];
+/** none: just who you are (enough to open folders shared with you); full: also your own Drive. */
+export type ScopeLevel = 'none' | 'file' | 'full';
+export const scopesFor = (level: ScopeLevel): string[] => (level === 'none' ? [...BASE_SCOPES] : [...BASE_SCOPES, level === 'full' ? DRIVE_FULL_SCOPE : DRIVE_FILE_SCOPE]);
 export const hasScope = (granted: string, level: ScopeLevel): boolean => {
   const s = granted.split(/\s+/);
   return s.includes(DRIVE_FULL_SCOPE) || (level === 'file' && s.includes(DRIVE_FILE_SCOPE));

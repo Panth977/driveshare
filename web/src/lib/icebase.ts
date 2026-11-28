@@ -12,12 +12,14 @@ export const db = getFirestore(app);
 const fns = getFunctions(app);
 
 export const googleSignIn = callable(fns, api.googleSignIn);
-export const linkedShares = callable(fns, api.linkedShares);
+export const grantsList = callable(fns, api.grantsList);
+export const grantSave = callable(fns, api.grantSave);
+export const grantDelete = callable(fns, api.grantDelete);
+export const grantRecount = callable(fns, api.grantRecount);
 export const createShare = callable(fns, api.createShare);
 export const updateShare = callable(fns, api.updateShare);
 export const deleteShare = callable(fns, api.deleteShare);
 export const syncShare = callable(fns, api.syncShare);
-export const sweepNow = callable(fns, api.sweepNow);
 export const shareInfo = callable(fns, api.shareInfo);
 export const startUpload = callable(fns, api.startUpload);
 export const finishUpload = callable(fns, api.finishUpload);

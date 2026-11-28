@@ -1,6 +1,11 @@
 import { defineApi, endpoint } from '@panth977/icebase/api';
 import { f } from '@panth977/icebase/schema';
 
+const GRANT = f.map({
+  id: f.string(), ownerEmail: f.string(), ownerName: f.string(), folderId: f.string(), folderName: f.string(),
+  granteeEmail: f.string(), role: f.enum(['admin', 'viewer']), capBytes: f.number(), usedBytes: f.number(),
+});
+
 const shareInfo = f.map({
   name: f.string(),
   capBytes: f.number(),
@@ -18,17 +23,16 @@ export const api = defineApi({
     tag: 'Account',
     summary: 'Exchange a Google authorization code: signs you in and keeps your Drive connection',
     input: f.map({ code: f.string({ min: 1 }), redirectUri: f.optional(f.string()) }),
-    output: f.map({ token: f.string(), role: f.enum(['admin', 'linked']), driveConnected: f.boolean(), scope: f.string() }),
+    output: f.map({ token: f.string(), driveConnected: f.boolean(), scope: f.string() }),
     errors: {
       'invalid-argument': 'The code was rejected by Google',
-      'permission-denied': 'This account may not use this DriveShare, or Drive access was not granted',
-      'failed-precondition': 'needs-full-drive: a linked account must grant full Drive access (ask again with that scope)',
+      'permission-denied': 'Nothing was shared with this account yet (invite only)',
     },
     auth: 'none',
   }),
   driveAccess: endpoint({
     tag: 'My Drive',
-    summary: 'A short-lived Google access token for the owner\'s whole Drive (the browser talks to Drive itself)',
+    summary: 'A short-lived Google access token for your own whole Drive (the browser talks to Drive itself)',
     input: f.map({}),
     output: f.map({ accessToken: f.string(), expiresAt: f.number(), email: f.string() }),
     errors: { 'failed-precondition': 'needs-full-drive: grant full Drive access first (or drive-not-connected)' },
@@ -54,11 +58,47 @@ export const api = defineApi({
     output: f.map({ state: f.enum(['waiting', 'approved', 'used', 'expired']), token: f.optional(f.string()) }),
     auth: 'none',
   }),
-  linkedShares: endpoint({
-    tag: 'Linked accounts',
-    summary: 'The shares your account is linked to (drop files into their Drive folders)',
+  grantsList: endpoint({
+    tag: 'Grants',
+    summary: 'Folders shared with you, and folders you shared, inside DriveShare',
     input: f.map({}),
-    output: f.map({ shares: f.array(f.map({ name: f.string(), folderId: f.string(), folderUrl: f.string(), ownerEmail: f.string(), capBytes: f.number(), usedBytes: f.number() })) }),
+    output: f.map({ withMe: f.array(GRANT), byMe: f.array(GRANT) }),
+  }),
+  grantSave: endpoint({
+    tag: 'Grants',
+    summary: 'Share one of your folders with a Google account inside DriveShare (or change its role / cap)',
+    input: f.map({
+      folderId: f.string({ min: 1, max: 128 }),
+      email: f.string({ min: 3, max: 254 }),
+      role: f.enum(['admin', 'viewer']),
+      capBytes: f.optional(f.number({ int: true, min: 0 })),
+    }),
+    output: f.map({ grant: GRANT }),
+    errors: { 'failed-precondition': 'needs-full-drive: connect your Drive first', 'invalid-argument': 'Not a folder of yours, or not an email' },
+  }),
+  grantDelete: endpoint({
+    tag: 'Grants',
+    summary: 'Stop sharing (the owner), or leave a folder shared with you (the grantee)',
+    input: f.map({ grantId: f.string({ max: 64 }) }),
+    output: f.map({ ok: f.boolean() }),
+    errors: { 'not-found': 'No such grant' },
+  }),
+  grantRecount: endpoint({
+    tag: 'Grants',
+    summary: 'Recount the bytes added through a grant (files it uploaded that are still there)',
+    input: f.map({ grantId: f.string({ max: 64 }) }),
+    output: f.map({ usedBytes: f.number(), files: f.number() }),
+    errors: { 'not-found': 'No such grant' },
+  }),
+  gatewayGrant: endpoint({
+    tag: 'Gateway',
+    summary: 'For the gateway only (needs its key): the grant behind a request, and the owner\'s access token',
+    input: f.map({ grantId: f.string({ max: 64 }), key: f.string({ max: 200 }), charge: f.optional(f.number({ int: true, min: 0 })) }),
+    output: f.map({
+      folderId: f.string(), folderName: f.string(), role: f.enum(['admin', 'viewer', 'owner']), who: f.string(), whoName: f.string(),
+      capBytes: f.number(), usedBytes: f.number(), accessToken: f.string(), expiresAt: f.number(),
+    }),
+    errors: { 'permission-denied': 'Wrong key, or the grant is not yours', 'not-found': 'No such grant', 'resource-exhausted': 'Over the grant\'s cap' },
   }),
   createShare: endpoint({
     tag: 'Shares',
@@ -74,7 +114,7 @@ export const api = defineApi({
   }),
   updateShare: endpoint({
     tag: 'Shares',
-    summary: 'Change a share: name, cap, link, password, Drive view, linked accounts',
+    summary: 'Change a share: name, cap, link, password, Drive view',
     input: f.map({
       shareId: f.string(),
       name: f.optional(f.string({ min: 1, max: 120 })),
@@ -86,10 +126,9 @@ export const api = defineApi({
       password: f.optional(f.string({ max: 200 })),
       rotateSecret: f.optional(f.boolean()),
       publicView: f.optional(f.boolean()),
-      linkedEmails: f.optional(f.array(f.string({ max: 254 }), { max: 50 })),
     }),
     output: f.map({ ok: f.boolean(), warnings: f.array(f.string()) }),
-    errors: { 'not-found': 'No such share', 'failed-precondition': 'Linked accounts need full Drive access for the owner' },
+    errors: { 'not-found': 'No such share' },
   }),
   deleteShare: endpoint({
     tag: 'Shares',
@@ -103,13 +142,6 @@ export const api = defineApi({
     summary: 'Count what is really in the folder now (and drop stale upload reservations)',
     input: f.map({ shareId: f.string() }),
     output: f.map({ usedBytes: f.number(), fileCount: f.number(), reservedBytes: f.number() }),
-    errors: { 'not-found': 'No such share' },
-  }),
-  sweepNow: endpoint({
-    tag: 'Linked accounts',
-    summary: 'Move files that linked accounts dropped into a share to your Drive, now',
-    input: f.map({ shareId: f.string() }),
-    output: f.map({ moved: f.number(), overCap: f.number(), failed: f.number(), left: f.number(), errors: f.array(f.string()) }),
     errors: { 'not-found': 'No such share' },
   }),
   shareInfo: endpoint({

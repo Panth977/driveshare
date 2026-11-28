@@ -8,6 +8,7 @@ import { collection, doc, onSnapshot, serverTimestamp, setDoc } from '@panth977/
 import { settings } from '@driveshare/backend/schema';
 import { auth, db } from './icebase.ts';
 import { tv } from './tv.svelte.ts';
+import { mydrive } from './mydrive.svelte.ts';
 
 export type Action = 'comment' | 'share' | 'edit' | 'bin';
 export const ACTIONS: { id: Action; label: string; hint: string }[] = [
@@ -115,6 +116,8 @@ class Profiles {
 
   /** May the person on this screen do `action`? Asks the PIN when that profile wants it. */
   async allow(action: Action, toast?: (t: string) => void): Promise<boolean> {
+    // In a folder shared with you, your role there comes first.
+    if (!mydrive.can(action)) { toast?.(`In a shared folder, ${mydrive.grant?.role === 'viewer' ? 'viewers' : 'you'} cannot ${ACTIONS.find((a) => a.id === action)!.hint}.`); return false; }
     if (!this.active) return true;
     const p = this.current;
     if (!p) return false;
@@ -157,7 +160,7 @@ class Profiles {
   }
 
   /** Without asking: is `action` shown as available at all? */
-  can(action: Action): boolean { return !this.active || !!this.current?.can[action]; }
+  can(action: Action): boolean { return mydrive.can(action) && (!this.active || !!this.current?.can[action]); }
 }
 
 export const profiles = new Profiles();

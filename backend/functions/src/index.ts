@@ -1,6 +1,7 @@
 // DriveShare functions. Bytes never pass through here: uploads go from the browser straight to
-// Google (a resumable session opened with the owner's token), and the linked-account sweep only
-// makes Drive API calls. Each upload costs two small function calls; the sweep one per schedule tick.
+// Google (a resumable session opened with the owner's token). Folders shared inside DriveShare
+// (grants) are served by the gateway (gateway/, a Cloudflare Worker), which asks gatewayGrant for
+// the grant and the owner's token about every five minutes per person.
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { HttpsError, onCall, onSchedule } from '@panth977/icebase-server/functions';
 import { getAdminAuth, getAdminFirestore, initializeAdminApp } from '@panth977/icebase-server/admin';
@@ -9,17 +10,16 @@ import {
 } from '@panth977/icebase/firestore';
 import config from '../../icebase.config.ts';
 import { api } from '../../icebase/api.ts';
-import { drive, shares, transfers, tvLogins, uploads, users } from '../../icebase/schema.ts';
+import { drive, grants, shares, tvLogins, uploads, users } from '../../icebase/schema.ts';
 import { ORIGINS, REGION, deployment } from '../../deployment.ts';
-import { DRIVE_FULL_SCOPE, RESERVE_MS, ROOT_FOLDER, cleanName, hasScope, room } from '../../shared.ts';
+import { DRIVE_FULL_SCOPE, FOLDER_MIME, RESERVE_MS, ROOT_FOLDER, cleanName, room } from '../../shared.ts';
 import { Drive, DriveError, folderUrl, sizeOf } from './drive.ts';
-import { sweepShare, type SweepItem } from './sweep.ts';
 
 const app = initializeAdminApp(config, (process.env.ICEBASE_ENV ?? 'prod') as 'local' | 'prod');
 const db = getAdminFirestore(app);
 const auth = getAdminAuth(app);
 
-const SECRETS = ['GOOGLE_CLIENT_SECRET', 'TOKEN_KEY'];
+const SECRETS = ['GOOGLE_CLIENT_SECRET', 'TOKEN_KEY', 'GATEWAY_KEY'];
 // Small, mostly-waiting calls: a fraction of a CPU each (billed far below a full vCPU).
 const opts = { secrets: SECRETS, cors: ORIGINS, region: REGION, cpu: 'gcf_gen1' as const, memory: '256MiB' as const };
 const ADMINS = (process.env.ADMIN_EMAILS ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -86,11 +86,12 @@ async function driveFor(uid: string): Promise<Drive> {
 
 const isAdmin = (email?: string) => !!email && ADMINS.includes(email.toLowerCase());
 
+/** The signed-in account (anyone who got in: invite only, see googleSignIn). Drive calls fail later if it has no Drive connected. */
 function admin(req: { auth?: { uid: string; token: Record<string, unknown> } }): string {
-  const email = req.auth?.token.email as string | undefined;
-  if (!req.auth || !isAdmin(email)) throw new HttpsError('permission-denied', 'Only the owner of this DriveShare can do that.');
+  if (!req.auth) throw new HttpsError('unauthenticated', 'Sign in first');
   return req.auth.uid;
 }
+const emailOf = (req: { auth?: { token: Record<string, unknown> } }) => String(req.auth?.token.email ?? '').toLowerCase();
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Share = Record<string, any>;
@@ -140,46 +141,40 @@ export const googleSignIn = onCall(api.googleSignIn, opts, async (req) => {
   if (c.aud !== deployment.googleClientId || !c.email || c.email_verified === false) throw new HttpsError('invalid-argument', 'ID token is not for this app');
   const email = c.email.toLowerCase();
 
-  let role: 'admin' | 'linked';
-  if (isAdmin(email)) role = 'admin';
-  else if (!(await getDocs(query(collection(db, shares), where('linkedEmails', 'array-contains', email), limit(1)))).empty) role = 'linked';
-  else throw new HttpsError('permission-denied', 'This DriveShare is private. If its owner added your Google account to a share, sign in again after they saved it.');
+  // Invite only: the admin, and accounts that something was shared with (or that shared something).
+  if (!isAdmin(email) && !(await isInvited(email))) {
+    throw new HttpsError('permission-denied', 'Nothing has been shared with this Google account in DriveShare yet. Ask the person sharing to add this email, then sign in again.');
+  }
 
   const scope = t.scope ?? '';
-  const level = hasScope(scope, 'full') && scope.split(' ').includes(DRIVE_FULL_SCOPE) ? 'full' : hasScope(scope, 'file') ? 'file' : null;
-  if (!level) throw new HttpsError('permission-denied', 'Google did not give DriveShare access to your Drive. Sign in again and tick the Google Drive box.');
-  // A linked account signs in with the small scope first (we don't know who it is yet); the app then asks for the full one.
-  if (role === 'linked' && level !== 'full') throw new HttpsError('failed-precondition', 'needs-full-drive', { email });
-
+  const full = scope.split(' ').includes(DRIVE_FULL_SCOPE);
   const uid = `google:${c.sub}`;
   await auth.getUser(uid).catch(() => auth.createUser({ uid, email, displayName: c.name, photoURL: c.picture, emailVerified: true }));
   const existing = (await getDoc(userRef(uid))).data() as { driveScope?: string } | undefined;
 
   let driveConnected: boolean;
-  if (t.refresh_token) {
+  if (t.refresh_token && full) {
     await setDoc(driveDoc(uid), { refreshToken: encrypt(t.refresh_token), scope, updatedAt: serverTimestamp() } as never);
     driveConnected = true;
   } else {
     driveConnected = (await getDoc(driveDoc(uid))).exists();
   }
   // Keep the wider scope we already hold (include_granted_scopes keeps old grants on the token).
-  const driveScope = level === 'full' || existing?.driveScope === 'full' ? 'full' : 'file';
+  const driveScope = full || existing?.driveScope === 'full' ? 'full' : existing?.driveScope === 'file' ? 'file' : undefined;
   await setDoc(userRef(uid), {
-    email, name: c.name ?? email, ...(c.picture ? { photo: c.picture } : {}), role, driveScope,
+    email, name: c.name ?? email, ...(c.picture ? { photo: c.picture } : {}), ...(driveScope ? { driveScope } : {}),
     lastLogin: serverTimestamp(), ...(existing ? {} : { createdAt: serverTimestamp() }),
   } as never, { merge: true });
 
-  const token = await auth.createCustomToken(uid, { role });
-  return { token, role, driveConnected, scope };
+  const token = await auth.createCustomToken(uid, {});
+  return { token, driveConnected, scope };
 });
 
 // ─── My Drive: the browser talks to Drive itself ──────────────────────────────
 
 export const driveAccess = onCall(api.driveAccess, opts, async (req) => {
-  // The owner, and linked accounts (verified when they signed in): each gets a token for their own Drive only.
+  // Anyone signed in (invite only), for their own Drive only.
   if (!req.auth) throw new HttpsError('unauthenticated', 'Sign in first');
-  const email = req.auth.token.email as string | undefined;
-  if (!isAdmin(email) && req.auth.token.role !== 'linked') throw new HttpsError('permission-denied', 'This DriveShare is private.');
   const uid = req.auth.uid;
   const a = await accessFor(uid);
   if (!a.scope.split(' ').includes(DRIVE_FULL_SCOPE)) throw new HttpsError('failed-precondition', 'needs-full-drive');
@@ -216,8 +211,8 @@ async function tvRequest(id: string, secret: string) {
 }
 
 export const tvApprove = onCall(api.tvApprove, opts, async (req) => {
-  // The owner or a linked account approves a TV for itself (the TV gets that account's own session).
-  if (!req.auth || (!isAdmin(req.auth.token.email as string | undefined) && req.auth.token.role !== 'linked')) throw new HttpsError('permission-denied', 'This DriveShare is private.');
+  // A signed-in account approves a TV for itself (the TV gets that account's own session).
+  if (!req.auth) throw new HttpsError('unauthenticated', 'Sign in first');
   const uid = req.auth.uid;
   const t = await tvRequest(req.data.id, req.data.secret);
   if (!t || t.state !== 'waiting' || t.expiresAt.toMillis() < Date.now()) throw new HttpsError('not-found', 'The QR code expired or was used; show a new one on the TV');
@@ -237,16 +232,119 @@ export const tvClaim = onCall(api.tvClaim, opts, async (req) => {
     won = true;
   });
   if (!won) return { state: 'used' as const };
-  const u = (await getDoc(userRef(t.uid))).data() as { role?: 'admin' | 'linked' } | undefined;
-  return { state: 'approved' as const, token: await auth.createCustomToken(t.uid, { role: u?.role ?? 'admin' }) };
+  return { state: 'approved' as const, token: await auth.createCustomToken(t.uid, {}) };
 });
 
-export const linkedShares = onCall(api.linkedShares, opts, async (req) => {
-  const email = String(req.auth?.token.email ?? '').toLowerCase();
-  if (!email) throw new HttpsError('unauthenticated', 'Sign in first');
-  const snap = await getDocs(query(collection(db, shares), where('linkedEmails', 'array-contains', email)));
+// ─── grants: a folder shared inside DriveShare only ──────────────────────────
+
+const grantRef = (id: string) => doc(collection(db, grants), id);
+type Grant = { ownerUid: string; ownerEmail: string; ownerName: string; folderId: string; folderName: string; granteeEmail: string; role: 'admin' | 'viewer'; capBytes: number; usedBytes: number };
+const grantOut = (id: string, g: Grant) => ({
+  id, ownerEmail: g.ownerEmail, ownerName: g.ownerName, folderId: g.folderId, folderName: g.folderName,
+  granteeEmail: g.granteeEmail, role: g.role, capBytes: g.capBytes ?? 0, usedBytes: g.usedBytes ?? 0,
+});
+const validEmail = (e: string) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
+
+/** Somebody shared something with this email, or this email shared something (invite only sign-in). */
+async function isInvited(email: string): Promise<boolean> {
+  if (!(await getDocs(query(collection(db, grants), where('granteeEmail', '==', email), limit(1)))).empty) return true;
+  return !(await getDocs(query(collection(db, grants), where('ownerEmail', '==', email), limit(1)))).empty;
+}
+
+async function loadGrant(id: string): Promise<Grant> {
+  if (!validId(id)) throw new HttpsError('not-found', 'No such grant');
+  const g = (await getDoc(grantRef(id))).data() as Grant | undefined;
+  if (!g) throw new HttpsError('not-found', 'No such grant');
+  return g;
+}
+
+export const grantsList = onCall(api.grantsList, opts, async (req) => {
+  const uid = admin(req);
+  const email = emailOf(req);
+  const [mine, withMe] = await Promise.all([
+    getDocs(query(collection(db, grants), where('ownerUid', '==', uid))),
+    email ? getDocs(query(collection(db, grants), where('granteeEmail', '==', email))) : Promise.resolve({ docs: [] as never[] }),
+  ]);
   return {
-    shares: snap.docs.map((d) => d.data() as Share).filter((s) => s.enabled).map((s) => ({ name: s.name, folderId: s.folderId, folderUrl: folderUrl(s.folderId), ownerEmail: s.ownerEmail, capBytes: s.capBytes, usedBytes: s.usedBytes })),
+    byMe: mine.docs.map((d) => grantOut(d.id, d.data() as Grant)),
+    withMe: withMe.docs.map((d) => grantOut(d.id, d.data() as Grant)),
+  };
+});
+
+export const grantSave = onCall(api.grantSave, opts, async (req) => {
+  const uid = admin(req);
+  const me = emailOf(req);
+  const email = req.data.email.trim().toLowerCase();
+  if (!validEmail(email)) throw new HttpsError('invalid-argument', 'That is not an email address');
+  if (email === me) throw new HttpsError('invalid-argument', 'That is your own account');
+  const a = await accessFor(uid);
+  if (!a.scope.split(' ').includes(DRIVE_FULL_SCOPE)) throw new HttpsError('failed-precondition', 'needs-full-drive');
+  const d = new Drive(a.token);
+  const folder = await d.get(req.data.folderId).catch(() => null);
+  if (!folder || folder.mimeType !== FOLDER_MIME || folder.trashed) throw new HttpsError('invalid-argument', 'Not a folder in your Drive');
+  const id = createHash('sha256').update(`${uid}\n${folder.id}\n${email}`).digest('base64url').slice(0, 24);
+  const ref = grantRef(id);
+  const old = (await getDoc(ref)).data() as Grant | undefined;
+  const u = (await getDoc(userRef(uid))).data() as { name?: string } | undefined;
+  const g: Grant = {
+    ownerUid: uid, ownerEmail: me, ownerName: u?.name ?? me, folderId: folder.id, folderName: cleanName(folder.name, 300),
+    granteeEmail: email, role: req.data.role, capBytes: req.data.capBytes ?? old?.capBytes ?? 0, usedBytes: old?.usedBytes ?? 0,
+  };
+  await setDoc(ref, { ...g, updatedAt: serverTimestamp(), ...(old ? {} : { createdAt: serverTimestamp() }) } as never, { merge: true });
+  return { grant: grantOut(id, g) };
+});
+
+export const grantDelete = onCall(api.grantDelete, opts, async (req) => {
+  const uid = admin(req);
+  const g = await loadGrant(req.data.grantId);
+  if (g.ownerUid !== uid && g.granteeEmail !== emailOf(req)) throw new HttpsError('not-found', 'No such grant');
+  await deleteDoc(grantRef(req.data.grantId));
+  return { ok: true };
+});
+
+export const grantRecount = onCall(api.grantRecount, { ...opts, timeoutSeconds: 120 }, async (req) => {
+  const uid = admin(req);
+  const g = await loadGrant(req.data.grantId);
+  if (g.ownerUid !== uid) throw new HttpsError('not-found', 'No such grant');
+  const files = await (await driveFor(uid)).list(`appProperties has { key='dsGrant' and value='${req.data.grantId}' } and trashed = false`);
+  const live = files.filter((f) => f.appProperties?.dsDel !== '1');
+  const usedBytes = live.reduce((n, f) => n + sizeOf(f), 0);
+  await updateDoc(grantRef(req.data.grantId), { usedBytes, updatedAt: serverTimestamp() } as never);
+  return { usedBytes, files: live.length };
+});
+
+/**
+ * The gateway's door. Called by the Cloudflare Worker with the person's own Firebase ID token (so
+ * req.auth is them) and the gateway key (so a browser cannot call it and get the owner's token).
+ * `charge`: bytes an upload is about to add; refused when over the grant's cap.
+ */
+export const gatewayGrant = onCall(api.gatewayGrant, opts, async (req) => {
+  const want = process.env.GATEWAY_KEY ?? '';
+  if (!want || !sameSecret(req.data.key, want)) throw new HttpsError('permission-denied', 'Wrong gateway key');
+  const uid = admin(req);
+  const email = emailOf(req);
+  const g = await loadGrant(req.data.grantId);
+  const isOwner = g.ownerUid === uid;
+  if (!isOwner && g.granteeEmail !== email) throw new HttpsError('permission-denied', 'This folder is not shared with you');
+  const role = isOwner ? 'owner' as const : g.role;
+  let usedBytes = g.usedBytes ?? 0;
+  const charge = req.data.charge ?? 0;
+  if (charge > 0) {
+    if (role === 'viewer') throw new HttpsError('permission-denied', 'Viewers cannot upload');
+    usedBytes = await runTransaction(db, async (tx) => {
+      const cur = (await tx.get(grantRef(req.data.grantId))).data() as Grant | undefined;
+      if (!cur) throw new HttpsError('not-found', 'No such grant');
+      const used = cur.usedBytes ?? 0;
+      if (!isOwner && cur.capBytes > 0 && used + charge > cur.capBytes) throw new HttpsError('resource-exhausted', 'Not enough room left under this folder\'s cap');
+      tx.update(grantRef(req.data.grantId), { usedBytes: increment(charge) } as never);
+      return used + charge;
+    });
+  }
+  const a = await accessFor(g.ownerUid);
+  const u = (await getDoc(userRef(uid))).data() as { name?: string } | undefined;
+  return {
+    folderId: g.folderId, folderName: g.folderName, role, who: email, whoName: u?.name ?? email,
+    capBytes: g.capBytes ?? 0, usedBytes, accessToken: a.token, expiresAt: Date.now() + (a.expiresIn - 120) * 1000,
   };
 });
 
@@ -275,7 +373,7 @@ export const createShare = onCall(api.createShare, opts, async (req) => {
     usedBytes: 0, reservedBytes: 0, fileCount: 0,
     enabled: true, uploadLink: true, secret: newSecret(),
     ...(pw ? { passwordHash: hashPassword(pw) } : {}),
-    publicView: false, linkedEmails: [], linked: false,
+    publicView: false,
     createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
   } as never);
   return { shareId: ref.id, folderId: folder.id };
@@ -295,7 +393,7 @@ export const updateShare = onCall(api.updateShare, opts, async (req) => {
   if (x.rotateSecret) patch.secret = newSecret();
   if (x.password !== undefined) patch.passwordHash = x.password.trim() ? hashPassword(x.password.trim()) : deleteField();
 
-  const needsDrive = x.name !== undefined || x.publicView !== undefined || x.linkedEmails !== undefined;
+  const needsDrive = x.name !== undefined || x.publicView !== undefined;
   const d = needsDrive ? await driveFor(uid) : null;
   if (x.name !== undefined) await d!.update(s.folderId, { name: cleanName(x.name) }).catch((e) => warnings.push(`Folder not renamed: ${e.message}`));
 
@@ -307,28 +405,6 @@ export const updateShare = onCall(api.updateShare, opts, async (req) => {
     patch.publicView = x.publicView;
   }
 
-  if (x.linkedEmails !== undefined) {
-    const next = [...new Set(x.linkedEmails.map((e) => e.trim().toLowerCase()).filter((e) => /^[^@\s]+@[^@\s]+$/.test(e)))].filter((e) => e !== s.ownerEmail);
-    if (next.length) {
-      const me = (await getDoc(userRef(uid))).data() as { driveScope?: string } | undefined;
-      if (me?.driveScope !== 'full') throw new HttpsError('failed-precondition', 'needs-full-drive');
-    }
-    const before: string[] = s.linkedEmails ?? [];
-    const perms = await d!.permissions(s.folderId);
-    for (const e of next.filter((e) => !before.includes(e))) {
-      if (perms.some((p) => p.type === 'user' && p.emailAddress?.toLowerCase() === e)) continue;
-      await d!.addPermission(s.folderId, { type: 'user', role: 'writer', emailAddress: e }, {
-        notify: true,
-        message: `Files you put in this folder move to ${s.ownerEmail}'s Drive and stop using your storage. Link your account once at ${ORIGINS[0]}/link`,
-      }).catch((err) => warnings.push(`${e}: ${err.message}`));
-    }
-    for (const e of before.filter((e) => !next.includes(e))) {
-      const p = perms.find((p) => p.type === 'user' && p.emailAddress?.toLowerCase() === e && p.role !== 'owner');
-      if (p) await d!.deletePermission(s.folderId, p.id).catch((err) => warnings.push(`${e}: ${err.message}`));
-    }
-    patch.linkedEmails = next;
-    patch.linked = next.length > 0;
-  }
   await updateDoc(shareRef(x.shareId), patch as never);
   return { ok: true, warnings };
 });
@@ -348,7 +424,6 @@ export const deleteShare = onCall(api.deleteShare, opts, async (req) => {
   const s = await ownShare(uid, req.data.shareId);
   if (req.data.trashFolder) await (await driveFor(uid)).update(s.folderId, { trashed: true }).catch(() => {});
   await deleteAll(collection(db, uploads, req.data.shareId) as any);
-  await deleteAll(collection(db, transfers, req.data.shareId) as any);
   await deleteDoc(shareRef(req.data.shareId));
   return { ok: true };
 });
@@ -501,133 +576,6 @@ export const finishUploads = onCall(api.finishUploads, opts, async (req) => {
   }
   const after = (await getDoc(shareRef(req.data.shareId))).data() as Share;
   return { results, usedBytes: after.usedBytes, reservedBytes: after.reservedBytes, capBytes: after.capBytes };
-});
-
-// ─── linked accounts: hand files over to the owner ────────────────────────────
-
-async function sweepOne(shareId: string, deadline: number, force = false) {
-  const s = (await getDoc(shareRef(shareId))).data() as Share | undefined;
-  if (!s || !s.enabled || !s.linkedEmails?.length) return { moved: 0, overCap: 0, failed: 0, left: 0, errors: [] as string[], skipped: true };
-  const owner = await driveFor(s.ownerUid);
-  const linked = [];
-  const errors: string[] = [];
-  // Walking a big shared tree costs about a minute; most ticks there is nothing new. Each linked
-  // account's change feed says whether it added files of its own since the last run: if none did,
-  // this tick ends here (one or two Drive calls, no walk).
-  const feeds: { uid: string; next: string }[] = [];
-  let anyNew = !!s.sweepLeft || force;
-  for (const email of s.linkedEmails as string[]) {
-    const u = await getDocs(query(collection(db, users), where('email', '==', email), limit(1)));
-    if (u.empty) { errors.push(`${email}: has not linked yet (${ORIGINS[0]}/link)`); continue; }
-    try {
-      const uid = u.docs[0]!.id;
-      const d = await driveFor(uid);
-      linked.push({ email, drive: d });
-      const stored = (await getDoc(driveDoc(uid))).data() as { feedToken?: string } | undefined;
-      if (!stored?.feedToken) { anyNew = true; feeds.push({ uid, next: await d.startPageToken() }); continue; }
-      const f = await d.newOwnFiles(stored.feedToken);
-      anyNew ||= f.any;
-      feeds.push({ uid, next: f.next });
-    } catch {
-      errors.push(`${email}: Drive access was revoked; they need to link again`);
-    }
-  }
-  if (!anyNew) {
-    for (const f of feeds) await updateDoc(driveDoc(f.uid), { feedToken: f.next } as never);
-    return { moved: 0, overCap: 0, failed: 0, left: 0, errors, skipped: true };
-  }
-  // Save as we go: a run that is cut off keeps what it moved, and the dashboard fills in live.
-  const save = async (items: SweepItem[]) => {
-    const b = writeBatch(db);
-    for (const i of items) {
-      b.set(doc(collection(db, transfers, shareId), i.id), { name: i.name, size: i.size, from: i.from, state: i.state, ...(i.error ? { error: i.error } : {}), at: now() } as never);
-    }
-    const moved = items.filter((i) => i.state === 'moved');
-    const bytes = moved.reduce((n, i) => n + i.size, 0);
-    const files = moved.filter((i) => i.size > 0).length;
-    if (bytes || files) b.update(shareRef(shareId), { usedBytes: increment(bytes), fileCount: increment(files) } as never);
-    await b.commit();
-  };
-  const r = await sweepShare({ folderId: s.folderId, ownerEmail: s.ownerEmail, capBytes: s.capBytes, usedBytes: s.usedBytes, owner, linked, deadline, onProgress: save });
-  errors.push(...r.errors);
-  await updateDoc(shareRef(shareId), {
-    lastSweep: serverTimestamp(),
-    lastError: errors.length ? errors.join('\n').slice(0, 2000) : deleteField(),
-    sweepLeft: r.left ? r.left : deleteField(),
-  } as never);
-  // Move the feed on only when nothing is left: otherwise the next tick sees the same files and goes on.
-  if (!r.left) for (const f of feeds) await updateDoc(driveDoc(f.uid), { feedToken: f.next } as never);
-  const n = (st: string) => r.items.filter((i) => i.state === st).length;
-  return { moved: n('moved'), overCap: n('over-cap'), failed: n('failed'), left: r.left, errors, skipped: false };
-}
-
-export const sweepNow = onCall(api.sweepNow, { ...opts, timeoutSeconds: 120 }, async (req) => {
-  const uid = admin(req);
-  await ownShare(uid, req.data.shareId);
-  const r = await sweepOne(req.data.shareId, Date.now() + 90_000, true);
-  return { moved: r.moved, overCap: r.overCap, failed: r.failed, left: r.left, errors: r.errors };
-});
-
-/** One tick: only shares with linked accounts are read (one query when there are none). */
-// cpu 'gcf_gen1': a fraction of a CPU (the sweep mostly waits on Drive), billed at a sixth of a full one.
-/**
- * A shared folder is one space: when someone with access removes a file or folder from it in Google
- * Drive, it should be gone for everyone. Google does not bin a file you remove but don't own: it
- * moves it to the owner's My Drive root (still using their storage). So each tick reads the share
- * owner's change feed, and files that came from a share and now sit in the root go to the owner's
- * bin: files handed over by the sweep (a transfers record) or uploaded through a share link
- * (dsShare). Anything else in the root is left alone.
- */
-async function binShareOrphans(ownerUid: string, shareIds: string[]): Promise<void> {
-  const d = await driveFor(ownerUid);
-  const stored = (await getDoc(driveDoc(ownerUid))).data() as { orphanFeed?: string } | undefined;
-  if (!stored?.orphanFeed) { await updateDoc(driveDoc(ownerUid), { orphanFeed: await d.startPageToken() } as never); return; }
-  const { files, next } = await d.orphanedSince(stored.orphanFeed);
-  for (const f of files) {
-    let shareId = f.appProperties?.dsShare && shareIds.includes(f.appProperties.dsShare) ? f.appProperties.dsShare : '';
-    let size = shareId ? Number(f.size ?? 0) : 0; // uploaded through the share link: counted in its usage
-    let known = false;
-    if (!shareId) {
-      for (const id of shareIds) {
-        const t = await getDoc(doc(collection(db, transfers, id), f.id));
-        if (t.exists() && (t.data() as { state?: string }).state === 'moved') { shareId = id; known = true; size = Number((t.data() as { size?: number }).size ?? 0); break; }
-      }
-    }
-    if (!shareId) continue; // not from a share: leave it alone
-    try {
-      await d.update(f.id, { trashed: true });
-      const b = writeBatch(db);
-      const ref = doc(collection(db, transfers, shareId), f.id);
-      if (known) b.set(ref, { state: 'deleted', at: now() } as never, { merge: true } as never);
-      else b.set(ref, { name: f.name, size: Number(f.size ?? 0), from: 'share link', state: 'deleted', at: now() } as never);
-      if (size) b.update(shareRef(shareId), { usedBytes: increment(-size), fileCount: increment(-1) } as never);
-      await b.commit();
-      console.log(`share ${shareId}: ${f.name} was removed from the shared folder in Drive; moved to the owner's bin`);
-    } catch (e) {
-      console.error(`orphan ${f.id}:`, e instanceof DriveError ? e.message : e);
-    }
-  }
-  await updateDoc(driveDoc(ownerUid), { orphanFeed: next } as never);
-}
-
-export const sweep = onSchedule({ schedule: process.env.SWEEP_SCHEDULE || 'every 5 minutes', region: REGION, secrets: SECRETS, timeoutSeconds: 540, memory: '256MiB', cpu: 'gcf_gen1' }, async () => {
-  // Cloud Scheduler gives up on the call after 5 minutes: stop starting new hand-overs before that.
-  // What is left waits for the next tick (sweepLeft on the share).
-  const deadline = Date.now() + 250_000;
-  const snap = await getDocs(query(collection(db, shares), where('linked', '==', true)));
-  const byOwner = new Map<string, string[]>();
-  for (const d of snap.docs) { const o = (d.data() as Share).ownerUid as string; if (o) byOwner.set(o, [...(byOwner.get(o) ?? []), d.id]); }
-  for (const [owner, ids] of byOwner) {
-    try { await binShareOrphans(owner, ids); } catch (e) { console.error(`orphans ${owner}:`, e instanceof DriveError ? e.message : e); }
-  }
-  for (const d of snap.docs) {
-    try {
-      const r = await sweepOne(d.id, deadline);
-      if (r.moved || r.failed || r.left) console.log(`sweep ${d.id}: moved ${r.moved}, over cap ${r.overCap}, failed ${r.failed}, left ${r.left}`);
-    } catch (e) {
-      console.error(`sweep ${d.id}:`, e instanceof DriveError ? e.message : e);
-    }
-  }
 });
 
 /**

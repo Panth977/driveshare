@@ -7,20 +7,29 @@
 //   /__orig/<id>?v=&size= original files (the viewer's full picture, PDFs), cache first, up to 25 MB each.
 //
 // Caches are trimmed oldest-first; signing out deletes them.
+//
+// A `g=<grant>` parameter means the file is in a folder shared inside DriveShare: the request goes
+// to the gateway (GATEWAY below) with the person's own Firebase ID token instead of Google.
 const THUMBS = 'ds-thumb-v1';
 const ORIGS = 'ds-orig-v1';
 const MAX_THUMBS = 4000;
 const MAX_ORIGS = 300;
 const ORIG_MAX_BYTES = 25 * 1024 * 1024;
 const API = 'https://www.googleapis.com/drive/v3/files/';
+/** The page registers this worker as /media-sw.js?gw=<gateway URL> (backend/deployment.ts). */
+const GATEWAY = new URL(self.location.href).searchParams.get('gw') || '';
+/** Drive's files endpoint for a grant ('' = your own Drive at Google). */
+const filesApi = (g) => (g ? `${GATEWAY}/g/${encodeURIComponent(g)}/drive/v3/files/` : API);
 let token = '';
+/** Firebase ID tokens for the gateway (one per account; the grant only picks the URL). */
+let idToken = '';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('message', (e) => {
   if (e.data && e.data.type === 'token') token = e.data.token;
   // The viewer is about to show a video: fetch its first and last bytes now (see warm()).
-  if (e.data && e.data.type === 'warm' && e.data.id && e.data.size) e.waitUntil(warm({ clientId: e.source && e.source.id }, e.data.id, Number(e.data.size)).catch(() => {}));
+  if (e.data && e.data.type === 'warm' && e.data.id && e.data.size) e.waitUntil(warm({ clientId: e.source && e.source.id }, e.data.id, Number(e.data.size), e.data.g || '').catch(() => {}));
 });
 
 // ── video start-up: a video needs its first bytes and, for most phone videos, its index (the
@@ -31,11 +40,11 @@ self.addEventListener('message', (e) => {
 const HEAD = 256 << 10;
 const TAIL = 1 << 20;
 const warmed = new Map(); // id -> { size, head: Promise<Uint8Array|null>, tail: Promise<{start, bytes}|null> }
-function warm(e, id, size) {
+function warm(e, id, size, g) {
   if (!size || size < 2 * (HEAD + TAIL)) return Promise.resolve();
   let w = warmed.get(id);
   if (w && w.size === size) { warmed.delete(id); warmed.set(id, w); return Promise.all([w.head, w.tail]); }
-  const grab = (start, end) => authed(e, `${API}${encodeURIComponent(id)}?alt=media`, { range: `bytes=${start}-${end}` })
+  const grab = (start, end) => authed(e, `${filesApi(g)}${encodeURIComponent(id)}?alt=media`, { range: `bytes=${start}-${end}` }, undefined, g)
     .then((r) => (r.status === 206 ? r.arrayBuffer() : null)).then((b) => (b ? new Uint8Array(b) : null)).catch(() => null);
   const tailStart = size - TAIL;
   w = { size, head: grab(0, HEAD - 1), tail: grab(tailStart, size - 1).then((bytes) => (bytes ? { start: tailStart, bytes } : null)) };
@@ -49,7 +58,7 @@ function ranged(bytes, start, end, size, type) {
 }
 
 /** Answer a range from the warmed head/tail when possible (the head continues with a live stream). */
-async function fromWarm(e, id, range, size, type) {
+async function fromWarm(e, id, range, size, type, g) {
   const w = warmed.get(id);
   const m = /bytes=(\d+)-(\d*)/.exec(range || 'bytes=0-');
   if (!w || w.size !== size || !m) return null;
@@ -69,7 +78,7 @@ async function fromWarm(e, id, range, size, type) {
   // Ask Drive for the rest right away (its answer takes about a second), and hand out the
   // cached start meanwhile.
   const ctrl = new AbortController();
-  const rest = authed(e, `${API}${encodeURIComponent(id)}?alt=media`, { range: `bytes=${head.length}-${end}` }, ctrl.signal);
+  const rest = authed(e, `${filesApi(g)}${encodeURIComponent(id)}?alt=media`, { range: `bytes=${head.length}-${end}` }, ctrl.signal, g);
   rest.catch(() => {});
   let reader = null;
   const body = new ReadableStream({
@@ -88,7 +97,7 @@ async function fromWarm(e, id, range, size, type) {
   return new Response(body, { status: 206, headers: { 'content-type': type, 'content-length': String(end - start + 1), 'content-range': `bytes ${start}-${end}/${size}`, 'accept-ranges': 'bytes' } });
 }
 
-async function askToken(clientId, stale) {
+async function askToken(clientId, stale, g) {
   const list = clientId ? [await self.clients.get(clientId)] : await self.clients.matchAll({ type: 'window' });
   for (const c of list) {
     if (!c) continue;
@@ -96,16 +105,25 @@ async function askToken(clientId, stale) {
       const ch = new MessageChannel();
       const timer = setTimeout(() => resolve(''), 8000);
       ch.port1.onmessage = (m) => { clearTimeout(timer); resolve((m.data && m.data.token) || ''); };
-      c.postMessage({ type: 'need-token', stale: stale || '' }, [ch.port2]);
+      c.postMessage({ type: 'need-token', stale: stale || '', g: g || '' }, [ch.port2]);
     });
     if (t) return t;
   }
   return '';
 }
 
-/** fetch with the owner's token; asks the page for a new one once if Google says 401. */
-async function authed(e, url, headers = {}, signal) {
+/** fetch with your Drive token (or, for a grant, your ID token for the gateway); asks the page for a new one once on 401. */
+async function authed(e, url, headers = {}, signal, g) {
   const client = e.clientId || e.resultingClientId;
+  if (g) {
+    if (!idToken) idToken = await askToken(client, '', g);
+    let res = await fetch(url, { headers: { ...headers, authorization: `Bearer ${idToken}` }, signal });
+    if (res.status === 401) {
+      idToken = await askToken(client, idToken, g);
+      res = await fetch(url, { headers: { ...headers, authorization: `Bearer ${idToken}` }, signal });
+    }
+    return res;
+  }
   if (!token) token = await askToken(client);
   let res = await fetch(url, { headers: { ...headers, authorization: `Bearer ${token}` }, signal });
   if (res.status === 401) {
@@ -138,9 +156,10 @@ async function media(e, url) {
   const id = decodeURIComponent(url.pathname.slice('/__media/'.length));
   const range = e.request.headers.get('range');
   const size0 = Number(url.searchParams.get('size') || 0);
-  const hit = await fromWarm(e, id, range, size0, url.searchParams.get('type') || 'video/mp4').catch(() => null);
+  const g = url.searchParams.get('g') || '';
+  const hit = await fromWarm(e, id, range, size0, url.searchParams.get('type') || 'video/mp4', g).catch(() => null);
   if (hit) return hit;
-  const res = await authed(e, `${API}${encodeURIComponent(id)}?alt=media`, range ? { range } : {});
+  const res = await authed(e, `${filesApi(g)}${encodeURIComponent(id)}?alt=media`, range ? { range } : {}, undefined, g);
   const out = plain(res, { 'accept-ranges': 'bytes' });
   // Google's CORS answer hides Content-Range, which a <video> needs to seek: rebuild it from the
   // range we asked for, the length we got and the file size the page put in the URL.
@@ -171,7 +190,8 @@ async function thumb(e, url) {
   }
   if (!res || !res.ok) {
     // The signed link expired (they last hours): ask Drive for a new one.
-    const meta = await authed(e, `${API}${encodeURIComponent(id)}?fields=thumbnailLink`).then((r) => r.json()).catch(() => null);
+    const g = url.searchParams.get('g') || '';
+    const meta = await authed(e, `${filesApi(g)}${encodeURIComponent(id)}?fields=thumbnailLink`, {}, undefined, g).then((r) => r.json()).catch(() => null);
     link = meta && meta.thumbnailLink ? meta.thumbnailLink.replace(/=s\d+(-[a-z0-9-]+)?$/i, `=s${s}`) : '';
     if (!link) return new Response('', { status: 404 });
     res = await fetch(link, { mode: 'cors' }).catch(() => null);
@@ -190,7 +210,8 @@ async function original(e, url) {
   const cache = await caches.open(ORIGS);
   const hit = await cache.match(key);
   if (hit) return hit;
-  const res = await authed(e, `${API}${encodeURIComponent(id)}?alt=media`);
+  const g = url.searchParams.get('g') || '';
+  const res = await authed(e, `${filesApi(g)}${encodeURIComponent(id)}?alt=media`, {}, undefined, g);
   if (!res.ok) return plain(res);
   const size = Number(url.searchParams.get('size') || res.headers.get('content-length') || 0);
   if (size > ORIG_MAX_BYTES) return plain(res);
