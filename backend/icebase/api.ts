@@ -88,15 +88,21 @@ export const api = defineApi({
   }),
   capSet: endpoint({
     tag: 'Folder caps',
-    summary: 'Put a size cap on one of your folders (0 removes it); measures what it holds now',
-    input: f.map({ folderId: f.string({ min: 1, max: 128 }), capBytes: f.number({ int: true, min: 0 }) }),
+    summary: 'Put a size cap on one of your folders (0 removes it). usedBytes/files: what it holds, from your browser\'s size index (else 0 until capRecount counts it)',
+    input: f.map({
+      folderId: f.string({ min: 1, max: 128 }), capBytes: f.number({ int: true, min: 0 }),
+      usedBytes: f.optional(f.number({ int: true, min: 0 })), files: f.optional(f.number({ int: true, min: 0 })),
+    }),
     output: f.map({ cap: f.optional(CAP) }),
     errors: { 'invalid-argument': 'Not a folder of yours', 'failed-precondition': 'needs-full-drive: connect your Drive first' },
   }),
   capRecount: endpoint({
     tag: 'Folder caps',
-    summary: 'Measure what a capped folder holds now (files deleted in DriveShare do not count)',
-    input: f.map({ folderId: f.string({ min: 1, max: 128 }) }),
+    summary: 'What a capped folder holds now: from your browser\'s size index (usedBytes/files), or counted here by walking the folder (big folders: minutes)',
+    input: f.map({
+      folderId: f.string({ min: 1, max: 128 }),
+      usedBytes: f.optional(f.number({ int: true, min: 0 })), files: f.optional(f.number({ int: true, min: 0 })),
+    }),
     output: f.map({ cap: CAP }),
     errors: { 'not-found': 'That folder has no cap' },
   }),

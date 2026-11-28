@@ -127,6 +127,47 @@ export class Drive {
     return all;
   }
 
+  /**
+   * What a folder tree holds (files and bytes), without keeping the files: the same batched walk as
+   * walk(), asking only for size and labels and summing page by page, so 100k+ files fit in a small
+   * function. Files with `skipLabel`=1 (deleted in DriveShare) are left out.
+   */
+  async treeSize(folderId: string, opts: { batch?: number; parallel?: number; deadline?: number; skipLabel?: string } = {}): Promise<{ usedBytes: number; files: number }> {
+    const { batch = 40, parallel = 8, deadline = Infinity, skipLabel = 'dsDel' } = opts;
+    const seen = new Set([folderId]);
+    const counted = new Set<string>();
+    let usedBytes = 0, files = 0;
+    let level = [folderId];
+    while (level.length) {
+      if (Date.now() > deadline) throw new DriveError(408, 'Folder count ran out of time');
+      const groups: string[][] = [];
+      for (let i = 0; i < level.length; i += batch) groups.push(level.slice(i, i + batch));
+      const next: string[] = [];
+      await pool(groups, parallel, async (ids) => {
+        let page: string | undefined;
+        do {
+          const u = new URL(`${API}/files`);
+          u.searchParams.set('q', `(${ids.map((id) => `'${id}' in parents`).join(' or ')}) and trashed = false`);
+          u.searchParams.set('fields', 'nextPageToken,files(id,mimeType,size,appProperties)');
+          u.searchParams.set('pageSize', '1000');
+          u.searchParams.set('spaces', 'drive');
+          if (page) u.searchParams.set('pageToken', page);
+          const r = await this.call<{ files: DriveFile[]; nextPageToken?: string }>('GET', u.toString());
+          for (const k of r.files) {
+            if (k.mimeType === FOLDER_MIME) { if (!seen.has(k.id)) { seen.add(k.id); next.push(k.id); } continue; }
+            if (counted.has(k.id) || k.appProperties?.[skipLabel] === '1') continue;
+            counted.add(k.id);
+            files++;
+            usedBytes += Number(k.size ?? 0);
+          }
+          page = r.nextPageToken;
+        } while (page);
+      });
+      level = next;
+    }
+    return { usedBytes, files };
+  }
+
   createFolder(name: string, parent?: string, appProperties?: Record<string, string>): Promise<DriveFile> {
     return this.call('POST', `${API}/files?fields=${FILE_FIELDS}`, { name, mimeType: FOLDER_MIME, ...(parent ? { parents: [parent] } : {}), ...(appProperties ? { appProperties } : {}) });
   }

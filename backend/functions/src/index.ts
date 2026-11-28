@@ -312,20 +312,17 @@ export const grantDelete = onCall(api.grantDelete, opts, async (req) => {
 // ─── folder caps: a size limit on a folder, for every upload through DriveShare ────────────
 
 const capRef = (folderId: string) => doc(collection(db, caps), folderId);
-/** A cap's measure is trusted this long; an upload that would not fit measures again first (deletes free room). */
-const MEASURE_FRESH_MS = 10 * 60 * 1000;
 
-/** What a folder holds now: every file below it, without the ones deleted in DriveShare. */
-async function measure(d: Drive, folderId: string): Promise<{ usedBytes: number; files: number }> {
-  const all = await d.walk(folderId, { deadline: Date.now() + 100_000 });
-  const live = all.filter((f) => f.mimeType !== FOLDER_MIME && f.appProperties?.dsDel !== '1');
-  return { usedBytes: live.reduce((n, f) => n + sizeOf(f), 0), files: live.length };
+/** What a folder holds now: every file below it, without the ones deleted in DriveShare. Big trees take minutes. */
+async function measure(d: Drive, folderId: string, ms = 480_000): Promise<{ usedBytes: number; files: number }> {
+  return d.treeSize(folderId, { deadline: Date.now() + ms });
 }
 
 /**
  * An upload of `bytes` into `parentId` (a folder of `ownerUid`'s Drive) is about to start: check every
- * capped folder at or above `parentId` and count the bytes against each, or refuse. When it would not
- * fit and a measure is older than MEASURE_FRESH_MS, the folder is measured again first.
+ * capped folder at or above `parentId` and count the bytes against each, or refuse. Counts are kept
+ * fresh by the owner's browser (Recount in the Share dialog) and once a day (purgeDeleted); a walk
+ * here would hold the upload for minutes on a big folder.
  */
 async function chargeCaps(ownerUid: string, parentId: string, bytes: number): Promise<void> {
   const mine = (await getDocs(query(collection(db, caps), where('ownerUid', '==', ownerUid)))).docs.map((x) => x.data() as Cap);
@@ -347,19 +344,14 @@ async function chargeCaps(ownerUid: string, parentId: string, bytes: number): Pr
     for (const c of cur) if (c) tx.update(capRef(c.folderId), { usedBytes: increment(bytes) } as never);
     return [];
   });
-  let full = await attempt();
-  const stale = full.filter((c) => Date.now() - (c.measuredAt?.toMillis?.() ?? 0) > MEASURE_FRESH_MS);
-  if (stale.length) {
-    for (const c of stale) await updateDoc(capRef(c.folderId), { ...(await measure(d, c.folderId)), measuredAt: serverTimestamp() } as never);
-    full = await attempt();
-  }
+  const full = await attempt();
   if (full.length) {
     const c = full[0]!;
     throw new HttpsError('resource-exhausted', `“${c.folderName}” is full: ${formatBytes(c.usedBytes)} of its ${formatBytes(c.capBytes)} size limit is used`);
   }
 }
 
-export const capSet = onCall(api.capSet, { ...opts, timeoutSeconds: 120 }, async (req) => {
+export const capSet = onCall(api.capSet, opts, async (req) => {
   const uid = admin(req);
   const a = await accessFor(uid);
   if (!a.scope.split(' ').includes(DRIVE_FULL_SCOPE)) throw new HttpsError('failed-precondition', 'needs-full-drive');
@@ -372,18 +364,26 @@ export const capSet = onCall(api.capSet, { ...opts, timeoutSeconds: 120 }, async
   const links = await getDocs(query(collection(db, shares), where('ownerUid', '==', uid), where('folderId', '==', folder.id)));
   for (const l of links.docs) await updateDoc(l.ref, { capBytes: NO_CAP, updatedAt: serverTimestamp() } as never);
   if (!req.data.capBytes) { if (old) await deleteDoc(capRef(folder.id)); return {}; }
-  const m = await measure(d, folder.id);
+  // No walk here (a big folder takes minutes): the browser's size index says what it holds, or it
+  // stays as it was / 0 until capRecount (or the daily count) measures it.
+  const known = req.data.usedBytes !== undefined;
+  const m = known ? { usedBytes: req.data.usedBytes!, files: req.data.files ?? 0 } : { usedBytes: old?.usedBytes ?? 0, files: old?.files ?? 0 };
   const c = { ownerUid: uid, folderId: folder.id, folderName: cleanName(folder.name, 300), capBytes: req.data.capBytes, ...m };
-  await setDoc(capRef(folder.id), { ...c, measuredAt: serverTimestamp(), updatedAt: serverTimestamp() } as never);
+  const at = known ? Timestamp.now() : old?.measuredAt ?? Timestamp.fromMillis(0);
+  await setDoc(capRef(folder.id), { ...c, measuredAt: at, updatedAt: serverTimestamp() } as never);
   const { ownerUid: _o, ...view } = c;
-  return { cap: { ...view, measuredAt: Date.now() } };
+  return { cap: { ...view, measuredAt: at.toMillis() } };
 });
 
-export const capRecount = onCall(api.capRecount, { ...opts, timeoutSeconds: 120 }, async (req) => {
+export const capRecount = onCall(api.capRecount, { ...opts, timeoutSeconds: 540, memory: '512MiB' }, async (req) => {
   const uid = admin(req);
   const old = (await getDoc(capRef(req.data.folderId))).data() as Cap | undefined;
   if (!old || old.ownerUid !== uid) throw new HttpsError('not-found', 'That folder has no cap');
-  const m = await measure(await driveFor(uid), old.folderId);
+  const m = req.data.usedBytes !== undefined
+    ? { usedBytes: req.data.usedBytes, files: req.data.files ?? 0 }
+    : await measure(await driveFor(uid), old.folderId).catch((e) => {
+      throw new HttpsError('deadline-exceeded', `Counting “${old.folderName}” took too long (${(e as Error).message}); the daily count will try again`);
+    });
   await updateDoc(capRef(old.folderId), { ...m, measuredAt: serverTimestamp() } as never);
   return { cap: { ...capOut(old), ...m, measuredAt: Date.now() } };
 });
@@ -682,7 +682,7 @@ export const finishUploads = onCall(api.finishUploads, opts, async (req) => {
  * own bin (where Google keeps them 30 more days). One Drive query per account when nothing is due.
  */
 const DELETE_DAYS = 7;
-export const purgeDeleted = onSchedule({ schedule: process.env.PURGE_SCHEDULE || 'every day 03:30', timeZone: 'Asia/Kolkata', region: REGION, secrets: SECRETS, timeoutSeconds: 300, memory: '256MiB', cpu: 'gcf_gen1' }, async () => {
+export const purgeDeleted = onSchedule({ schedule: process.env.PURGE_SCHEDULE || 'every day 03:30', timeZone: 'Asia/Kolkata', region: REGION, secrets: SECRETS, timeoutSeconds: 540, memory: '256MiB', cpu: 'gcf_gen1' }, async () => {
   const cutoff = Date.now() - DELETE_DAYS * 86_400_000;
   for (const u of (await getDocs(collection(db, users))).docs) {
     let d: Drive;
@@ -695,6 +695,13 @@ export const purgeDeleted = onSchedule({ schedule: process.env.PURGE_SCHEDULE ||
         try { await d.update(f.id, { trashed: true }); binned++; } catch (e) { failed++; console.error(`purge ${f.id}:`, e instanceof DriveError ? e.message : e); }
       }
       if (due.length) console.log(`purge ${u.id}: ${binned} moved to Drive's bin, ${failed} failed`);
+      // Then count every capped folder of this account again (deletes free room; files may come from outside the app).
+      for (const c of (await getDocs(query(collection(db, caps), where('ownerUid', '==', u.id)))).docs) {
+        try {
+          const m = await measure(d, (c.data() as Cap).folderId, 240_000);
+          await updateDoc(c.ref, { ...m, measuredAt: serverTimestamp() } as never);
+        } catch (e) { console.error(`count ${c.id}:`, (e as Error).message); }
+      }
     } catch (e) {
       console.error(`purge ${u.id}:`, e instanceof DriveError ? e.message : e);
     }

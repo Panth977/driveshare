@@ -39,7 +39,12 @@
     e.preventDefault();
     const n = limit.trim() ? parseBytes(limit) : 0;
     if (!Number.isFinite(n) || n < 0) { error = 'Write the limit like 200 GB or 2 TB, or leave it empty for none.'; return; }
-    void run('limit', async () => { await grants.setCap(folder.id, n); limit = n ? formatBytes(n) : ''; });
+    void run('limit', async () => {
+      const r = await grants.setCap(folder.id, n);
+      limit = n ? formatBytes(n) : '';
+      // No size index in this browser yet: count it on the server (a minute or two for a big folder).
+      if (n && !r.counted) void run('recount', () => grants.recountCap(folder.id));
+    });
   }
   function add(e: Event) {
     e.preventDefault();
@@ -66,8 +71,8 @@
       <h3>Size limit</h3>
       <form class="row-form" onsubmit={saveLimit}>
         <input class="limit" placeholder="No limit (e.g. 200 GB)" bind:value={limit} aria-label="Size limit" />
-        <button disabled={!!busy}>{busy === 'limit' ? 'Measuring…' : 'Save'}</button>
-        {#if cap}<button type="button" class="ghost small" disabled={!!busy} onclick={() => run('recount', () => grants.recountCap(folder.id))}>{busy === 'recount' ? 'Counting…' : 'Recount'}</button>{/if}
+        <button disabled={!!busy}>{busy === 'limit' ? 'Saving…' : 'Save'}</button>
+        {#if cap}<button type="button" class="ghost small" disabled={!!busy} onclick={() => run('recount', () => grants.recountCap(folder.id))}>{busy === 'recount' ? 'Counting… (big folders: a minute or two)' : 'Recount'}</button>{/if}
       </form>
       {#if cap}
         <Usage cap={cap.capBytes} used={cap.usedBytes} />

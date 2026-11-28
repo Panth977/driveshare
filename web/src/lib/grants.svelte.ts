@@ -1,7 +1,8 @@
 // Folders shared inside DriveShare (grants): the ones shared with you, and the ones you shared.
 // One function call per session (kept in localStorage, so the Shared tab shows at once).
 import { account } from './account.svelte.ts';
-import { capCharge, capRecount, capSet, errorCode, errorText, grantDelete, grantSave, grantsList } from './icebase.ts';
+import { capCharge, capRecount, capSet, errorCode, errorText, grantDelete, grantSave, grantsList, longCall } from './icebase.ts';
+import { sizes } from './sizes.svelte.ts';
 import { DriveFail, type DriveApi } from './gdrive.ts';
 
 export type Role = 'admin' | 'viewer';
@@ -57,16 +58,23 @@ class Grants {
 
   capOf(folderId: string): CapView | undefined { return this.caps?.find((c) => c.folderId === folderId); }
 
-  /** Set (or with 0, remove) a folder's size limit. Measures the folder (a few seconds for big ones). */
-  async setCap(folderId: string, capBytes: number): Promise<void> {
-    const r = await capSet({ folderId, capBytes });
+  /**
+   * Set (or with 0, remove) a folder's size limit. What the folder holds comes from this browser's
+   * size index (instant); without one, `counted` is false and recountCap() should count it.
+   */
+  async setCap(folderId: string, capBytes: number): Promise<{ counted: boolean }> {
+    const known = indexed(folderId);
+    const r = await capSet({ folderId, capBytes, ...(known ?? {}) });
     this.caps = [...(this.caps ?? []).filter((c) => c.folderId !== folderId), ...(r.cap ? [r.cap] : [])];
     limitCache.clear();
     void this.load(true);
+    return { counted: !!known };
   }
 
+  /** Count what a limited folder holds: from the size index, else on the server (a minute or two for 100k files). */
   async recountCap(folderId: string): Promise<void> {
-    const r = await capRecount({ folderId });
+    const known = indexed(folderId);
+    const r = known ? await capRecount({ folderId, ...known }) : await longCall<{ cap: CapView }>('capRecount', { folderId });
     this.caps = (this.caps ?? []).map((c) => (c.folderId === folderId ? r.cap : c));
   }
 
@@ -87,6 +95,13 @@ class Grants {
 }
 
 export const grants = new Grants();
+
+/** What this browser's size index (My Drive's folder sizes) says a folder holds, when it is built. */
+function indexed(folderId: string): { usedBytes: number; files: number } | null {
+  if (sizes.state !== 'ready' && sizes.state !== 'updating') return null;
+  const t = sizes.of(folderId);
+  return t && sizes.count ? { usedBytes: Math.round(t.bytes), files: t.files } : null;
+}
 
 /** folder id → is it a limited folder or inside one (your own Drive)? Walked once per folder. */
 const limitCache = new Map<string, Promise<boolean>>();

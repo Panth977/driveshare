@@ -32,6 +32,20 @@ export const tvStart = callable(fns, api.tvStart);
 export const tvApprove = callable(fns, api.tvApprove);
 export const tvClaim = callable(fns, api.tvClaim);
 
+/**
+ * A callable that may run for minutes (the SDK gives up after 70 s): same protocol, plain fetch.
+ * For capRecount's server-side count of a big folder.
+ */
+export async function longCall<T>(name: string, data: unknown): Promise<T> {
+  const token = await auth.currentUser?.getIdToken();
+  const res = await fetch(`https://${config.functions?.region ?? 'us-central1'}-${config.firebase?.projectId}.cloudfunctions.net/${name}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ data }),
+  });
+  const j = (await res.json().catch(() => null)) as { result?: T; error?: { message?: string; status?: string } } | null;
+  if (!res.ok || !j || j.error || j.result === undefined) throw new Error(j?.error?.message ?? `${name}: HTTP ${res.status}`);
+  return j.result;
+}
+
 /** A readable message from a callable error. */
 export function errorText(e: unknown): string {
   const m = e instanceof Error ? e.message : String(e);
