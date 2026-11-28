@@ -13,7 +13,7 @@ Two ways in:
 | Who | Google accounts you name, as **viewer** or **admin** | anyone with the link (optional password) |
 | Where | inside DriveShare only: nothing changes in Google Drive, nothing shows up in their own Drive | a web page: drop files, they stream from the browser straight to Google |
 | Can | viewer: look, download, rename, rotate, star, comment · admin: also upload, new folders, move, delete | upload only |
-| Whose storage | yours from the first byte (optional cap per admin) | yours from the first byte, up to the link's cap |
+| Whose storage | yours from the first byte | yours from the first byte |
 | Needs | they sign in to DriveShare with that Google account (no Drive access asked) | nothing |
 
 Shared folders are served by a small gateway (a Cloudflare Worker, `gateway/`) that works on the folder
@@ -29,7 +29,7 @@ default in TV browsers, a toggle in the top bar elsewhere).
 
 - **Shared**: folders shared with you (open one: the same Finder, viewer and TV app, limited to your
   role), folders you shared (Manage: people, roles, caps, copy their link), upload links, and everything in
-  your Drive shared "anyone with the link". Share a folder from My Drive: right-click › *Share in DriveShare*.
+  your Drive shared "anyone with the link". Share a folder from My Drive: right-click › *Share…*: one dialog with the people, the folder's **size limit** (uploads through DriveShare stop when it is full: yours, theirs, the upload link's) and an optional upload link.
 - **My Drive**: a Finder for your whole Drive. List, grid and column views; every folder shows its real
   size and how many files and folders it holds; right-click (or hold OK on a remote) for open, preview,
   share link, star, rename, upload into, move to bin. Drop files or whole folders to upload them.

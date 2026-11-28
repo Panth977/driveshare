@@ -1,17 +1,24 @@
 // Folders shared inside DriveShare (grants): the ones shared with you, and the ones you shared.
 // One function call per session (kept in localStorage, so the Shared tab shows at once).
 import { account } from './account.svelte.ts';
-import { grantDelete, grantRecount, grantSave, grantsList } from './icebase.ts';
+import { capCharge, capRecount, capSet, errorCode, errorText, grantDelete, grantSave, grantsList } from './icebase.ts';
+import { DriveFail, type DriveApi } from './gdrive.ts';
 
 export type Role = 'admin' | 'viewer';
 export interface GrantView {
   id: string; ownerEmail: string; ownerName: string; folderId: string; folderName: string;
-  granteeEmail: string; role: Role; capBytes: number; usedBytes: number;
+  granteeEmail: string; role: Role;
+  /** The folder's size limit (0 = none). */
+  capBytes: number; usedBytes: number;
 }
+/** A size limit on one of your folders. */
+export interface CapView { folderId: string; folderName: string; capBytes: number; usedBytes: number; files: number; measuredAt: number }
 
 class Grants {
   withMe = $state<GrantView[] | null>(null);
   byMe = $state<GrantView[] | null>(null);
+  /** Your folders with a size limit. */
+  caps = $state<CapView[] | null>(null);
   error = $state('');
   private loadedFor = '';
   private pending: Promise<void> | null = null;
@@ -24,14 +31,15 @@ class Grants {
     if (!force && this.loadedFor === u.uid) return this.pending ?? Promise.resolve();
     if (this.loadedFor !== u.uid) {
       try {
-        const c = JSON.parse(localStorage.getItem(this.key) ?? 'null') as { withMe: GrantView[]; byMe: GrantView[] } | null;
-        if (c) { this.withMe = c.withMe; this.byMe = c.byMe; }
+        const c = JSON.parse(localStorage.getItem(this.key) ?? 'null') as { withMe: GrantView[]; byMe: GrantView[]; caps?: CapView[] } | null;
+        if (c) { this.withMe = c.withMe; this.byMe = c.byMe; this.caps = c.caps ?? []; }
       } catch { /* none */ }
     }
     this.loadedFor = u.uid;
     this.pending = grantsList({}).then((r) => {
       this.withMe = r.withMe;
       this.byMe = r.byMe;
+      this.caps = r.caps;
       this.error = '';
       localStorage.setItem(this.key, JSON.stringify(r));
     }, (e) => { this.error = (e as Error).message; }).finally(() => { this.pending = null; });
@@ -47,8 +55,23 @@ class Grants {
     return (this.byMe ?? []).filter((g) => g.folderId === folderId);
   }
 
-  async save(folderId: string, email: string, role: Role, capBytes?: number): Promise<GrantView> {
-    const r = await grantSave({ folderId, email, role, ...(capBytes !== undefined ? { capBytes } : {}) });
+  capOf(folderId: string): CapView | undefined { return this.caps?.find((c) => c.folderId === folderId); }
+
+  /** Set (or with 0, remove) a folder's size limit. Measures the folder (a few seconds for big ones). */
+  async setCap(folderId: string, capBytes: number): Promise<void> {
+    const r = await capSet({ folderId, capBytes });
+    this.caps = [...(this.caps ?? []).filter((c) => c.folderId !== folderId), ...(r.cap ? [r.cap] : [])];
+    limitCache.clear();
+    void this.load(true);
+  }
+
+  async recountCap(folderId: string): Promise<void> {
+    const r = await capRecount({ folderId });
+    this.caps = (this.caps ?? []).map((c) => (c.folderId === folderId ? r.cap : c));
+  }
+
+  async save(folderId: string, email: string, role: Role): Promise<GrantView> {
+    const r = await grantSave({ folderId, email, role });
     this.byMe = [...(this.byMe ?? []).filter((g) => g.id !== r.grant.id), r.grant];
     void this.load(true);
     return r.grant;
@@ -61,13 +84,47 @@ class Grants {
     void this.load(true);
   }
 
-  async recount(id: string): Promise<void> {
-    const r = await grantRecount({ grantId: id });
-    this.byMe = this.byMe?.map((g) => (g.id === id ? { ...g, usedBytes: r.usedBytes } : g)) ?? null;
-  }
 }
 
 export const grants = new Grants();
+
+/** folder id → is it a limited folder or inside one (your own Drive)? Walked once per folder. */
+const limitCache = new Map<string, Promise<boolean>>();
+function underLimit(drive: DriveApi, folderId: string): Promise<boolean> {
+  const capped = new Set((grants.caps ?? []).map((c) => c.folderId));
+  if (!capped.size) return Promise.resolve(false);
+  let p = limitCache.get(folderId);
+  if (!p) {
+    p = (async () => {
+      let at: string | undefined = folderId;
+      for (let i = 0; at && i < 80; i++) {
+        if (capped.has(at)) return true;
+        const known = limitCache.get(at);
+        if (known && at !== folderId) return known;
+        at = (await drive.get(at).catch(() => null))?.parents?.[0];
+      }
+      return false;
+    })();
+    limitCache.set(folderId, p);
+  }
+  return p;
+}
+
+/**
+ * Your own app is about to put `bytes` into `folderId`: when that folder has a size limit (or is
+ * inside one), ask the backend, which counts it or refuses (DriveFail reason 'folderFull').
+ * Shared folders (through the gateway) and the demo need nothing here.
+ */
+export async function checkLimit(drive: DriveApi, folderId: string, bytes: number): Promise<void> {
+  if (drive.demo || (drive as { grant?: string }).grant || !bytes) return;
+  if (!(await underLimit(drive, folderId))) return;
+  try {
+    await capCharge({ parentId: folderId, bytes });
+  } catch (e) {
+    if (errorCode(e) === 'resource-exhausted') throw new DriveFail(403, errorText(e), 'folderFull');
+    throw e;
+  }
+}
 
 /** What each role may do (D6: viewers may also star and comment; nobody but the owner shares further). */
 export function roleCan(role: Role | 'owner', action: 'comment' | 'share' | 'edit' | 'bin' | 'upload' | 'move'): boolean {

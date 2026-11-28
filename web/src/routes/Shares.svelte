@@ -5,8 +5,6 @@
   import { demoMode, mydrive } from '../lib/mydrive.svelte.ts';
   import { bytesOf, driveLink, failText, isFolder, kindOf, thumb, ago, type DFile } from '../lib/gdrive.ts';
   import { nav } from '../lib/router.svelte.ts';
-  import NewShare from '../components/NewShare.svelte';
-  import ShareCard from '../components/ShareCard.svelte';
   import FileIcon from '../components/drive/FileIcon.svelte';
   import GrantDialog from '../components/drive/GrantDialog.svelte';
   import { grants, roleHint, roleLabel, type GrantView } from '../lib/grants.svelte.ts';
@@ -14,21 +12,20 @@
   // Your own Drive is connected (needed to share folders and make upload links).
   const isOwner = $derived(demoMode || mydrive.state === 'ready');
   const noDrive = $derived(mydrive.state === 'needs-full');
-  /** Folders you shared, each with the people on it. */
+  /** Your folders that are shared, limited or have an upload link: one row each. */
+  type Mine = { folderId: string; folderName: string; people: GrantView[]; link: boolean };
   const mine = $derived.by(() => {
-    const by = new Map<string, { folderId: string; folderName: string; people: GrantView[] }>();
-    for (const g of grants.byMe ?? []) {
-      const f = by.get(g.folderId) ?? { folderId: g.folderId, folderName: g.folderName, people: [] };
-      f.people.push(g);
-      by.set(g.folderId, f);
-    }
+    const by = new Map<string, Mine>();
+    const get = (id: string, name: string) => { let f = by.get(id); if (!f) { f = { folderId: id, folderName: name, people: [], link: false }; by.set(id, f); } return f; };
+    for (const g of grants.byMe ?? []) get(g.folderId, g.folderName).people.push(g);
+    for (const c of grants.caps ?? []) get(c.folderId, c.folderName);
+    for (const l of list ?? []) if (l.enabled && l.uploadLink) get(l.folderId, l.name).link = true;
     return [...by.values()].sort((a, b) => a.folderName.localeCompare(b.folderName));
   });
   let managing = $state<{ id: string; name: string } | null>(null);
 
   let list = $state<ShareView[] | null>(null);
   let loadError = $state('');
-  let creating = $state(false);
 
   $effect(() => {
     const u = account.user;
@@ -59,6 +56,8 @@
 </script>
 
 <main class="wrap stack" style="gap:1.4rem">
+  <!-- Folders shared with you: shown when there are some (or you have no Drive of your own). -->
+  {#if noDrive || grants.withMe === null || grants.withMe.length}
   <section class="hero">
     <div>
       <h1>Shared with you</h1>
@@ -84,69 +83,56 @@
       {/each}
     </div>
   {/if}
+  {/if}
 
   <section class="hero" style="margin-top:0.6rem">
     <div>
-      <h2>You shared</h2>
-      <p class="muted small" style="margin:0.3rem 0 0">Folders of your Drive you gave to others inside DriveShare. Nothing changes in Google Drive. Share one from <b>My Drive</b> (right-click a folder › Share in DriveShare).</p>
+      <h2>Your shared folders</h2>
+      <p class="muted small" style="margin:0.3rem 0 0">A folder of yours: share it with people and give it a size limit. Nothing changes in Google Drive. To share another one, right-click it in <button class="link small" onclick={() => nav('/drive', false, true)}>My Drive</button> › <b>Share…</b></p>
     </div>
   </section>
   {#if noDrive}
     <div class="card stack" style="gap:0.6rem">
       <h3>Connect your Google Drive</h3>
-      <p class="muted small" style="margin:0">Optional. Only needed to share your own folders with others, make upload links, and use My Drive. Folders shared with you work without it.</p>
+      <p class="muted small" style="margin:0">Optional. Only needed to share your own folders and to use My Drive. Folders shared with you work without it.</p>
       <div><button class="primary" disabled={account.busy} onclick={async () => { if (await account.signIn('full')) { mydrive.reset(); void mydrive.start(); } }}>{account.busy ? 'Waiting for Google…' : 'Connect my Drive'}</button></div>
       {#if account.error}<p class="error">{account.error}</p>{/if}
     </div>
   {:else if mine.length === 0}
     <div class="card small muted">You have not shared any folder yet.</div>
   {:else}
-    <div class="links card">
+    {#if loadError}<p class="error">{loadError}</p>{/if}
+    <div class="folders">
       {#each mine as f (f.folderId)}
-        <div class="link-row">
-          <div class="lt"><FileIcon file={{ mimeType: 'application/vnd.google-apps.folder', name: '' }} size={1.4} /></div>
-          <div class="grow" style="min-width:0">
-            <div class="ellipsis">{f.folderName}</div>
-            <div class="tiny faint ellipsis">{f.people.map((p) => `${p.granteeEmail} (${roleLabel(p.role).toLowerCase()})`).join(' · ')}</div>
+        {@const cap = grants.capOf(f.folderId)}
+        <article class="card folder">
+          <div class="row" style="gap:0.8rem; align-items:center">
+            <FileIcon file={{ mimeType: 'application/vnd.google-apps.folder', name: '' }} size={1.6} />
+            <div class="grow" style="min-width:0">
+              <b class="ellipsis" style="display:block">{f.folderName}</b>
+              <div class="tiny muted ellipsis">
+                {f.people.length ? f.people.map((p) => `${p.granteeEmail} (${roleLabel(p.role).toLowerCase()})`).join(' · ') : 'No people'}{f.link ? ' · upload link on' : ''}
+              </div>
+            </div>
+            <button class="ghost small" onclick={() => nav(`/drive/${f.folderId}`, false, true)}>Open</button>
+            <button class="small" onclick={() => (managing = { id: f.folderId, name: f.folderName })}>Share…</button>
           </div>
-          <button class="ghost small" onclick={() => nav(`/drive/${f.folderId}`, false, true)}>Open</button>
-          <button class="small" onclick={() => (managing = { id: f.folderId, name: f.folderName })}>Manage</button>
-        </div>
+          {#if cap}
+            <div class="lim"><div class="bar"><div class="used" class:full={cap.usedBytes >= cap.capBytes} style:width="{Math.min(100, (cap.usedBytes / cap.capBytes) * 100)}%"></div></div>
+              <span class="tiny muted num">{formatBytes(cap.usedBytes)} of {formatBytes(cap.capBytes)}</span></div>
+          {:else}
+            <div class="tiny faint">No size limit</div>
+          {/if}
+        </article>
       {/each}
     </div>
   {/if}
 
-{#if isOwner}
-  <section class="hero" style="margin-top:0.6rem">
-    <div>
-      <h2>Upload links</h2>
-      <p class="muted small" style="margin:0.3rem 0 0">Capped folders of your Drive. Anyone with the link uploads into it, without signing in; it uses your storage.</p>
-    </div>
-    {#if !creating}<button class="primary" onclick={() => (creating = true)}>
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>New upload link</button>{/if}
-  </section>
-  {#if creating}<NewShare onclose={() => (creating = false)} />{/if}
-  {#if loadError}<p class="error">{loadError}</p>{/if}
-  {#if list === null}
-    <div class="skeleton" style="height:9rem"></div>
-  {:else if list.length === 0 && !creating}
-    <div class="card small muted">No upload links.</div>
-  {:else}
-    {#each list as s (s.id)}<ShareCard share={s} />{/each}
-  {/if}
-{/if}
-
 {#if !noDrive}
-  <section class="stack" style="gap:0.8rem; margin-top:0.8rem">
-    <div class="row spread">
-      <div>
-        <h2>Shared by link</h2>
-        <p class="muted small" style="margin:0.2rem 0 0">Anyone with the link can view these. Made from the viewer, or in Google Drive.</p>
-      </div>
-    </div>
-    {#if noDrive}
-      <div class="card small muted">Connect your Drive (above) to see these here.</div>
-    {:else if linksError}
+  <details class="pub">
+    <summary><b>Public Google Drive links</b> <span class="small muted">· {links?.length ?? '…'} files anyone with the link can view (made from the viewer, or in Google Drive)</span></summary>
+    <div style="margin-top:0.8rem">
+    {#if linksError}
       <p class="error">{linksError}</p>
     {:else if links === null}
       <div class="skeleton" style="height:4rem"></div>
@@ -170,7 +156,8 @@
         {/each}
       </div>
     {/if}
-  </section>
+    </div>
+  </details>
 {/if}
   <p class="small muted" style="margin-top:1rem">Several people on one TV? <button class="link small" onclick={() => nav('/tv-profiles')}>Set up TV profiles and PINs</button></p>
 </main>
@@ -179,6 +166,14 @@
 <style>
   .hero { display: flex; justify-content: space-between; align-items: flex-end; gap: 1rem; flex-wrap: wrap; }
   .empty { text-align: center; padding: 2.4rem; }
+  .folders { display: grid; gap: 0.7rem; }
+  .folder { display: grid; gap: 0.7rem; padding: 0.9rem 1.1rem; }
+  .lim { display: flex; align-items: center; gap: 0.8rem; }
+  .lim .bar { flex: 1; height: 6px; border-radius: 99px; background: var(--bg-2); overflow: hidden; }
+  .lim .used { height: 100%; background: var(--accent); }
+  .lim .used.full { background: var(--danger, #f05252); }
+  .pub { margin-top: 1rem; }
+  .pub summary { cursor: pointer; padding: 0.4rem 0; }
   .gcards { display: grid; gap: 0.8rem; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); }
   .gcard { display: flex; gap: 0.9rem; align-items: center; padding: 1rem 1.1rem; text-align: left; cursor: pointer; }
   .gcard:hover { border-color: var(--line-2); background: var(--panel-2); }

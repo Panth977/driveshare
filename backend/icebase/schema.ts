@@ -84,7 +84,7 @@ export const shares = collection('shares', {
     updatedAt: f.timestamp(),
     lastSync: f.optional(f.timestamp()),
   },
-  indexes: [index('ownerUid')],
+  indexes: [index('ownerUid'), index('ownerUid', 'folderId')],
 });
 
 /** One file sent through the upload link. */
@@ -121,10 +121,6 @@ export const grants = collection('grants', {
     granteeEmail: f.string(),
     /** admin: upload, new folders, move, delete. viewer: look, download, rename, rotate, star, comment. */
     role: f.enum(['admin', 'viewer']),
-    /** Bytes an admin may add through this grant (0 = no cap). */
-    capBytes: f.number({ int: true, min: 0 }),
-    /** Bytes added through this grant (uploads counted when they start; grantRecount recounts). */
-    usedBytes: f.number({ int: true, min: 0 }),
     createdAt: f.timestamp(),
     updatedAt: f.timestamp(),
   },
@@ -153,4 +149,24 @@ export const tvLogins = collection('tvLogins', {
   indexes: [],
 });
 
-export const schema = defineSchema({ users, drive, remote, settings, shares, uploads, grants, tvLogins });
+/**
+ * A size cap on a folder of the owner's Drive (doc id = folder id). Uploads through DriveShare into
+ * the folder or anything below it (a shared folder's gateway, the owner's own app) stop when the
+ * folder would go over. `usedBytes` = what the folder holds (measured by walking it, then counted up
+ * as uploads start; measured again when an upload would not fit and the last measure is old).
+ */
+export const caps = collection('caps', {
+  fields: {
+    ownerUid: f.string(),
+    folderId: f.string(),
+    folderName: f.string({ max: 300 }),
+    capBytes: f.number({ int: true, min: 1 }),
+    usedBytes: f.number({ int: true, min: 0 }),
+    files: f.number({ int: true, min: 0 }),
+    measuredAt: f.timestamp(),
+    updatedAt: f.timestamp(),
+  },
+  indexes: [index('ownerUid')],
+});
+
+export const schema = defineSchema({ users, drive, remote, settings, shares, uploads, grants, caps, tvLogins });

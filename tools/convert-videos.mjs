@@ -13,7 +13,7 @@
 // id, dsPlaySize = its size), which the viewer reads to play the copy instead.
 //
 //   node tools/convert-videos.mjs --move-copies   move copies made before this out of the old
-//                                                 "DriveShare previews" folder, next to their originals
+//                                                 "DriveShare/Video previews" folder, next to their originals
 //   MIN_FREE_GB=5 node tools/convert-videos.mjs   keep less disk spare (default 30 GB)
 //
 // Besides the old formats, every run also checks the codec of each .mp4/.mov (ffprobe reads just the
@@ -148,7 +148,9 @@ async function previewsFolder() {
   if (state.folder) return state.folder;
   const r = await json('GET', `${API}/files?q=${encodeURIComponent("appProperties has { key='dsPreviews' and value='1' } and trashed=false")}&fields=files(id)`);
   if (r.files[0]) return (state.folder = r.files[0].id);
-  const f = await json('POST', `${API}/files?fields=id`, JSON.stringify({ name: 'DriveShare previews', mimeType: 'application/vnd.google-apps.folder', description: 'MP4 copies of old videos (.mpg, .m2t…) so DriveShare can play them on the TV. Made by DriveShare; the originals are untouched.', appProperties: { dsPreviews: '1' } }));
+  // Inside the app's own "DriveShare" folder (dsRoot), not at the top of My Drive.
+  const home = await json('GET', `${API}/files?q=${encodeURIComponent("appProperties has { key='dsRoot' and value='1' } and trashed=false")}&fields=files(id)`);
+  const f = await json('POST', `${API}/files?fields=id`, JSON.stringify({ ...(home.files[0] ? { parents: [home.files[0].id] } : {}), name: 'Video previews', mimeType: 'application/vnd.google-apps.folder', description: 'MP4 copies of old videos (.mpg, .m2t…) so DriveShare can play them on the TV. Made by DriveShare; the originals are untouched.', appProperties: { dsPreviews: '1' } }));
   save();
   return (state.folder = f.id);
 }

@@ -1,5 +1,5 @@
 // Who is in a photo. The Mac's photo job (tools/photo-ai) labels each photo with
-// dsFaces = "<index file id>:<face ids, base 36>". The index file (in "DriveShare faces") gives each
+// dsFaces = "<index file id>:<face ids, base 36>". The index file (in "DriveShare/Faces") gives each
 // face's person; people.json gives the names. Both are small and kept here once fetched.
 import type { DFile, DriveApi } from './gdrive.ts';
 

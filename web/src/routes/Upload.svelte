@@ -28,7 +28,7 @@
   }
   void load();
 
-  const left = $derived(info ? room(info.capBytes, info.usedBytes, info.reservedBytes) : 0);
+  const left = $derived(info ? (info.capBytes ? room(info.capBytes, info.usedBytes, info.reservedBytes) : Infinity) : 0);
   const queued = $derived(items.filter((i) => i.state === 'waiting' || i.state === 'sending').reduce((n, i) => n + i.file.size - i.sent, 0));
 
   function add(files: FileList | File[] | null) {
@@ -51,7 +51,7 @@
   // to 50 finished files. Bytes always go from this browser straight to Google.
   const BATCH = 8;
   const BATCH_BYTES = 2 * 1024 ** 3;
-  const why = (code: string, text: string) => (code === 'resource-exhausted' ? 'Not enough room left under the cap.' : code === 'unauthenticated' ? 'Wrong password.' : code === 'out-of-range' && info?.maxFileBytes ? `Larger than ${formatBytes(info.maxFileBytes)}, the most this link takes per file.` : text);
+  const why = (code: string, text: string) => (code === 'resource-exhausted' ? 'The folder is full (its size limit).' : code === 'unauthenticated' ? 'Wrong password.' : code === 'out-of-range' && info?.maxFileBytes ? `Larger than ${formatBytes(info.maxFileBytes)}, the most this link takes per file.` : text);
 
   function sessionFor(item: Item): Promise<void> {
     if (item.session) return Promise.resolve();
@@ -146,7 +146,7 @@
       <p class="muted" style="margin:0">Files you send here go into the owner's Google Drive and use their storage, not yours. No account needed.</p>
     </div>
     <div class="card stack">
-      <Usage cap={info.capBytes} used={info.usedBytes} held={info.reservedBytes} />
+      {#if info.capBytes}<Usage cap={info.capBytes} used={info.usedBytes} held={info.reservedBytes} />{/if}
       {#if info.maxFileBytes}<p class="small muted" style="margin:0">Up to {formatBytes(info.maxFileBytes)} per file.</p>{/if}
       <div class="grid2">
         <label>Your name (optional, shown to the owner)<input bind:value={by} maxlength="80" placeholder="Anonymous" /></label>
@@ -159,7 +159,7 @@
         ondrop={(e) => { e.preventDefault(); over = false; add(e.dataTransfer?.files ?? null); }}>
         <p style="margin:0 0 10px; font-size:16px">Drop files here</p>
         <label class="btn primary" style="display:inline-flex">Choose files<input type="file" multiple hidden onchange={(e) => { add(e.currentTarget.files); e.currentTarget.value = ''; }} /></label>
-        <p class="small muted" style="margin:10px 0 0">{formatBytes(left)} left{queued ? ` · ${formatBytes(queued)} still to send` : ''}</p>
+        <p class="small muted" style="margin:10px 0 0">{info?.capBytes ? `${formatBytes(left)} left` : 'No size limit'}{queued ? ` · ${formatBytes(queued)} still to send` : ''}</p>
       </div>
       {#if info.folderUrl}<p class="small" style="margin:0"><a href={info.folderUrl} target="_blank" rel="noopener">See the folder in Google Drive</a></p>{/if}
     </div>

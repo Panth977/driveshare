@@ -3,8 +3,12 @@ import { f } from '@panth977/icebase/schema';
 
 const GRANT = f.map({
   id: f.string(), ownerEmail: f.string(), ownerName: f.string(), folderId: f.string(), folderName: f.string(),
-  granteeEmail: f.string(), role: f.enum(['admin', 'viewer']), capBytes: f.number(), usedBytes: f.number(),
+  granteeEmail: f.string(), role: f.enum(['admin', 'viewer']),
+  /** The size cap on this folder, if it has one (0 = none). */
+  capBytes: f.number(), usedBytes: f.number(),
 });
+
+const CAP = f.map({ folderId: f.string(), folderName: f.string(), capBytes: f.number(), usedBytes: f.number(), files: f.number(), measuredAt: f.number() });
 
 const shareInfo = f.map({
   name: f.string(),
@@ -62,16 +66,15 @@ export const api = defineApi({
     tag: 'Grants',
     summary: 'Folders shared with you, and folders you shared, inside DriveShare',
     input: f.map({}),
-    output: f.map({ withMe: f.array(GRANT), byMe: f.array(GRANT) }),
+    output: f.map({ withMe: f.array(GRANT), byMe: f.array(GRANT), caps: f.array(CAP) }),
   }),
   grantSave: endpoint({
     tag: 'Grants',
-    summary: 'Share one of your folders with a Google account inside DriveShare (or change its role / cap)',
+    summary: 'Share one of your folders with a Google account inside DriveShare (or change its role)',
     input: f.map({
       folderId: f.string({ min: 1, max: 128 }),
       email: f.string({ min: 3, max: 254 }),
       role: f.enum(['admin', 'viewer']),
-      capBytes: f.optional(f.number({ int: true, min: 0 })),
     }),
     output: f.map({ grant: GRANT }),
     errors: { 'failed-precondition': 'needs-full-drive: connect your Drive first', 'invalid-argument': 'Not a folder of yours, or not an email' },
@@ -83,29 +86,50 @@ export const api = defineApi({
     output: f.map({ ok: f.boolean() }),
     errors: { 'not-found': 'No such grant' },
   }),
-  grantRecount: endpoint({
-    tag: 'Grants',
-    summary: 'Recount the bytes added through a grant (files it uploaded that are still there)',
-    input: f.map({ grantId: f.string({ max: 64 }) }),
-    output: f.map({ usedBytes: f.number(), files: f.number() }),
-    errors: { 'not-found': 'No such grant' },
+  capSet: endpoint({
+    tag: 'Folder caps',
+    summary: 'Put a size cap on one of your folders (0 removes it); measures what it holds now',
+    input: f.map({ folderId: f.string({ min: 1, max: 128 }), capBytes: f.number({ int: true, min: 0 }) }),
+    output: f.map({ cap: f.optional(CAP) }),
+    errors: { 'invalid-argument': 'Not a folder of yours', 'failed-precondition': 'needs-full-drive: connect your Drive first' },
+  }),
+  capRecount: endpoint({
+    tag: 'Folder caps',
+    summary: 'Measure what a capped folder holds now (files deleted in DriveShare do not count)',
+    input: f.map({ folderId: f.string({ min: 1, max: 128 }) }),
+    output: f.map({ cap: CAP }),
+    errors: { 'not-found': 'That folder has no cap' },
+  }),
+  capCharge: endpoint({
+    tag: 'Folder caps',
+    summary: 'Your own app is about to upload `bytes` into `parentId`: refused when a capped folder above it would go over',
+    input: f.map({ parentId: f.string({ min: 1, max: 128 }), bytes: f.number({ int: true, min: 0 }) }),
+    output: f.map({ ok: f.boolean() }),
+    errors: { 'resource-exhausted': 'The folder is full (its cap)' },
   }),
   gatewayGrant: endpoint({
     tag: 'Gateway',
     summary: 'For the gateway only (needs its key): the grant behind a request, and the owner\'s access token',
-    input: f.map({ grantId: f.string({ max: 64 }), key: f.string({ max: 200 }), charge: f.optional(f.number({ int: true, min: 0 })) }),
+    input: f.map({
+      grantId: f.string({ max: 64 }), key: f.string({ max: 200 }),
+      /** An upload of `charge` bytes into `chargeParent` is about to start: check and count it against folder caps. */
+      charge: f.optional(f.number({ int: true, min: 0 })), chargeParent: f.optional(f.string({ max: 128 })),
+    }),
     output: f.map({
       folderId: f.string(), folderName: f.string(), role: f.enum(['admin', 'viewer', 'owner']), who: f.string(), whoName: f.string(),
-      capBytes: f.number(), usedBytes: f.number(), accessToken: f.string(), expiresAt: f.number(),
+      /** The owner has folder caps somewhere (else uploads need no charge call). */
+      capped: f.boolean(), accessToken: f.string(), expiresAt: f.number(),
     }),
-    errors: { 'permission-denied': 'Wrong key, or the grant is not yours', 'not-found': 'No such grant', 'resource-exhausted': 'Over the grant\'s cap' },
+    errors: { 'permission-denied': 'Wrong key, or the grant is not yours', 'not-found': 'No such grant', 'resource-exhausted': 'The folder is full (its cap)' },
   }),
   createShare: endpoint({
     tag: 'Shares',
-    summary: 'Make a capped folder in your Drive and its upload link',
+    summary: 'An upload link: for one of your folders (folderId), or a new folder in DriveShare/ (name)',
     input: f.map({
-      name: f.string({ min: 1, max: 120 }),
-      capBytes: f.number({ int: true, min: 1 }),
+      name: f.optional(f.string({ min: 1, max: 120 })),
+      /** Put the link on this existing folder (its size limit is the folder cap). */
+      folderId: f.optional(f.string({ min: 1, max: 128 })),
+      capBytes: f.optional(f.number({ int: true, min: 1 })),
       maxFileBytes: f.optional(f.number({ int: true, min: 0 })),
       password: f.optional(f.string({ max: 200 })),
     }),

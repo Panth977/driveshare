@@ -6,7 +6,7 @@
     ones wait in the dashboard for you to pick.
   * Faces (every photo): finds faces, gives each a fingerprint, groups alike faces into people. You
     name people and answer "same person?" in the dashboard. Each photo gets the label
-    dsFaces="<index file id>:<face ids>"; the index file (in "DriveShare faces") says which person
+    dsFaces="<index file id>:<face ids>"; the index file (in "DriveShare/Faces") says which person
     each face is, and people.json gives the names.
 
 Works from Drive's small copies of each photo (1024 px), never the originals. Everything is kept in
@@ -153,7 +153,10 @@ def faces_folder():
     if r.get('files'):
         f = r['files'][0]['id']
     else:
-        f = http('POST', f'{API}/files?fields=id', {'name': 'DriveShare faces', 'mimeType': 'application/vnd.google-apps.folder',
+        # Inside the app's own "DriveShare" folder (dsRoot), not at the top of My Drive.
+        rq = "appProperties has { key='dsRoot' and value='1' } and trashed=false"
+        home = http('GET', f'{API}/files?q={urllib.parse.quote(rq)}&fields=files(id)').get('files') or []
+        f = http('POST', f'{API}/files?fields=id', {**({'parents': [home[0]['id']]} if home else {}), 'name': 'Faces', 'mimeType': 'application/vnd.google-apps.folder',
                  'description': 'Who is in which photo, for DriveShare (made on the Mac by tools/photo-ai). Safe to keep; small.', 'appProperties': {'dsFacesHome': '1'}})['id']
     kv('facesFolder', f)
     return f

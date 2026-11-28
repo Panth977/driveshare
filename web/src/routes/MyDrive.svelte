@@ -261,8 +261,8 @@
       { label: folder ? 'Open' : 'Open in viewer', key: '↵', run: () => open(f) },
       ...(folder ? [{ label: 'Preview all, one by one', key: 'Space', run: () => preview(f) }] : []),
       ...(ownOnly ? [{ label: folder ? 'Show on TV, one by one' : 'Show on TV', run: () => void tvSend(f) }] : []),
-      ...(ownOnly && folder ? [{ label: 'Share in DriveShare…', run: () => (granting = f), sep: true }] : []),
-      ...(ownOnly ? [{ label: 'Share link…', key: 'S', run: () => (sharing = f), sep: !folder }] : []),
+      ...(ownOnly && folder ? [{ label: 'Share…  (people, size limit)', run: () => (granting = f), sep: true }] : []),
+      ...(ownOnly ? [{ label: 'Public Google link…', key: 'S', run: () => (sharing = f), sep: !folder }] : []),
       ...(canEdit ? [{ label: f.starred ? 'Remove star' : 'Star', key: '*', run: () => void star(f), sep: !ownOnly }, { label: 'Rename…', key: 'F2', run: () => rename(f) }] : []),
       ...(folder && canUp ? [{ label: 'Upload a folder into this…', run: () => { uploadTarget = f.id; void uploadFolder(); } }, { label: 'Sync a local folder into this…', run: () => void syncFolder({ id: f.id, name: f.name }) }] : []),
       ...(ownOnly ? [{ label: 'Open in Google Drive', run: () => window.open(driveLink(f), '_blank', 'noopener'), sep: true }] : []),
@@ -450,8 +450,8 @@
         <div class="sharedhead">
           <div class="tiny muted">Shared by {mydrive.grant?.ownerName || mydrive.grant?.ownerEmail}</div>
           <div class="small"><b>{roleLabel(mydrive.grant!.role)}</b> <span class="muted">· {roleHint(mydrive.grant!.role)}</span></div>
-          {#if mydrive.grant!.role === 'admin' && mydrive.grant!.capBytes}
-            <div class="tiny muted num">{formatBytes(mydrive.grant!.usedBytes)} of {formatBytes(mydrive.grant!.capBytes)} added</div>
+          {#if mydrive.grant!.capBytes}
+            <div class="tiny muted num">{formatBytes(mydrive.grant!.usedBytes)} of {formatBytes(mydrive.grant!.capBytes)} used</div>
             <div class="bar"><div class="used" style:width="{Math.min(100, (mydrive.grant!.usedBytes / mydrive.grant!.capBytes) * 100)}%"></div></div>
           {/if}
         </div>
@@ -534,7 +534,7 @@
         </div>
         {#if current}
           <button class="ghost" onclick={() => preview(current)} title="Preview everything here, one by one"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>Preview</button>
-          {#if !inShare && current !== mydrive.rootId}<button class="ghost" onclick={() => { granting = path.at(-1) ?? null; }} title="Share this folder with someone, inside DriveShare only">Share…</button>{/if}
+          {#if !inShare && current !== mydrive.rootId}<button class="ghost" onclick={() => { granting = path.at(-1) ?? null; }} title="Share this folder with people and give it a size limit (inside DriveShare only)">Share…</button>{/if}
           {#if canUp}
           <button class="ghost" onclick={newFolder}>New folder</button>
           <button onclick={() => void syncFolder()} title="Pick a folder on this computer: whatever is missing here gets uploaded">
@@ -655,8 +655,8 @@
               </dl>
               <div class="row">
                 <button class="primary small" onclick={() => (isFolder(sel!) ? preview(sel!) : open(sel!))}>{isFolder(sel) ? 'Preview all' : 'Open'}</button>
-                {#if ownOnly}<button class="small" onclick={() => (sharing = sel!)}>Share link</button>{/if}
-                {#if ownOnly && isFolder(sel)}<button class="small" onclick={() => (granting = sel!)}>Share in DriveShare</button>{/if}
+                {#if ownOnly && isFolder(sel)}<button class="small" onclick={() => (granting = sel!)}>Share…</button>{/if}
+                {#if ownOnly}<button class="small" onclick={() => (sharing = sel!)}>Public Google link</button>{/if}
               </div>
             </div>
           {/if}

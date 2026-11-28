@@ -10,9 +10,9 @@ import {
 } from '@panth977/icebase/firestore';
 import config from '../../icebase.config.ts';
 import { api } from '../../icebase/api.ts';
-import { drive, grants, shares, tvLogins, uploads, users } from '../../icebase/schema.ts';
+import { caps, drive, grants, shares, tvLogins, uploads, users } from '../../icebase/schema.ts';
 import { ORIGINS, REGION, deployment } from '../../deployment.ts';
-import { DRIVE_FULL_SCOPE, FOLDER_MIME, RESERVE_MS, ROOT_FOLDER, cleanName, room } from '../../shared.ts';
+import { DRIVE_FULL_SCOPE, FOLDER_MIME, RESERVE_MS, ROOT_FOLDER, cleanName, formatBytes, room } from '../../shared.ts';
 import { Drive, DriveError, folderUrl, sizeOf } from './drive.ts';
 
 const app = initializeAdminApp(config, (process.env.ICEBASE_ENV ?? 'prod') as 'local' | 'prod');
@@ -238,11 +238,13 @@ export const tvClaim = onCall(api.tvClaim, opts, async (req) => {
 // ─── grants: a folder shared inside DriveShare only ──────────────────────────
 
 const grantRef = (id: string) => doc(collection(db, grants), id);
-type Grant = { ownerUid: string; ownerEmail: string; ownerName: string; folderId: string; folderName: string; granteeEmail: string; role: 'admin' | 'viewer'; capBytes: number; usedBytes: number };
-const grantOut = (id: string, g: Grant) => ({
+type Grant = { ownerUid: string; ownerEmail: string; ownerName: string; folderId: string; folderName: string; granteeEmail: string; role: 'admin' | 'viewer' };
+type Cap = { ownerUid: string; folderId: string; folderName: string; capBytes: number; usedBytes: number; files: number; measuredAt: Timestamp };
+const grantOut = (id: string, g: Grant, cap?: Cap) => ({
   id, ownerEmail: g.ownerEmail, ownerName: g.ownerName, folderId: g.folderId, folderName: g.folderName,
-  granteeEmail: g.granteeEmail, role: g.role, capBytes: g.capBytes ?? 0, usedBytes: g.usedBytes ?? 0,
+  granteeEmail: g.granteeEmail, role: g.role, capBytes: cap?.capBytes ?? 0, usedBytes: cap?.usedBytes ?? 0,
 });
+const capOut = (c: Cap) => ({ folderId: c.folderId, folderName: c.folderName, capBytes: c.capBytes, usedBytes: c.usedBytes, files: c.files ?? 0, measuredAt: c.measuredAt?.toMillis?.() ?? 0 });
 const validEmail = (e: string) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
 
 /** Somebody shared something with this email, or this email shared something (invite only sign-in). */
@@ -265,9 +267,14 @@ export const grantsList = onCall(api.grantsList, opts, async (req) => {
     getDocs(query(collection(db, grants), where('ownerUid', '==', uid))),
     email ? getDocs(query(collection(db, grants), where('granteeEmail', '==', email))) : Promise.resolve({ docs: [] as never[] }),
   ]);
+  const myCaps = (await getDocs(query(collection(db, caps), where('ownerUid', '==', uid)))).docs.map((d) => d.data() as Cap);
+  const capOn = new Map(myCaps.map((c) => [c.folderId, c]));
+  // A folder shared with you shows its cap when the cap is on that folder itself.
+  const theirs = await Promise.all(withMe.docs.map((d) => getDoc(capRef((d.data() as Grant).folderId)).then((c) => c.data() as Cap | undefined)));
   return {
-    byMe: mine.docs.map((d) => grantOut(d.id, d.data() as Grant)),
-    withMe: withMe.docs.map((d) => grantOut(d.id, d.data() as Grant)),
+    byMe: mine.docs.map((d) => grantOut(d.id, d.data() as Grant, capOn.get((d.data() as Grant).folderId))),
+    withMe: withMe.docs.map((d, i) => grantOut(d.id, d.data() as Grant, theirs[i])),
+    caps: myCaps.map(capOut),
   };
 });
 
@@ -288,10 +295,10 @@ export const grantSave = onCall(api.grantSave, opts, async (req) => {
   const u = (await getDoc(userRef(uid))).data() as { name?: string } | undefined;
   const g: Grant = {
     ownerUid: uid, ownerEmail: me, ownerName: u?.name ?? me, folderId: folder.id, folderName: cleanName(folder.name, 300),
-    granteeEmail: email, role: req.data.role, capBytes: req.data.capBytes ?? old?.capBytes ?? 0, usedBytes: old?.usedBytes ?? 0,
+    granteeEmail: email, role: req.data.role,
   };
   await setDoc(ref, { ...g, updatedAt: serverTimestamp(), ...(old ? {} : { createdAt: serverTimestamp() }) } as never, { merge: true });
-  return { grant: grantOut(id, g) };
+  return { grant: grantOut(id, g, (await getDoc(capRef(folder.id))).data() as Cap | undefined) };
 });
 
 export const grantDelete = onCall(api.grantDelete, opts, async (req) => {
@@ -302,21 +309,97 @@ export const grantDelete = onCall(api.grantDelete, opts, async (req) => {
   return { ok: true };
 });
 
-export const grantRecount = onCall(api.grantRecount, { ...opts, timeoutSeconds: 120 }, async (req) => {
+// ─── folder caps: a size limit on a folder, for every upload through DriveShare ────────────
+
+const capRef = (folderId: string) => doc(collection(db, caps), folderId);
+/** A cap's measure is trusted this long; an upload that would not fit measures again first (deletes free room). */
+const MEASURE_FRESH_MS = 10 * 60 * 1000;
+
+/** What a folder holds now: every file below it, without the ones deleted in DriveShare. */
+async function measure(d: Drive, folderId: string): Promise<{ usedBytes: number; files: number }> {
+  const all = await d.walk(folderId, { deadline: Date.now() + 100_000 });
+  const live = all.filter((f) => f.mimeType !== FOLDER_MIME && f.appProperties?.dsDel !== '1');
+  return { usedBytes: live.reduce((n, f) => n + sizeOf(f), 0), files: live.length };
+}
+
+/**
+ * An upload of `bytes` into `parentId` (a folder of `ownerUid`'s Drive) is about to start: check every
+ * capped folder at or above `parentId` and count the bytes against each, or refuse. When it would not
+ * fit and a measure is older than MEASURE_FRESH_MS, the folder is measured again first.
+ */
+async function chargeCaps(ownerUid: string, parentId: string, bytes: number): Promise<void> {
+  const mine = (await getDocs(query(collection(db, caps), where('ownerUid', '==', ownerUid)))).docs.map((x) => x.data() as Cap);
+  if (!mine.length || !bytes) return;
+  const capped = new Set(mine.map((c) => c.folderId));
+  const d = await driveFor(ownerUid);
+  // The folder and its ancestors (Drive files have one parent in My Drive).
+  const hit: string[] = [];
+  let at: string | undefined = parentId;
+  for (let i = 0; at && i < 80; i++) {
+    if (capped.has(at)) hit.push(at);
+    at = (await d.get(at).catch(() => null))?.parents?.[0];
+  }
+  if (!hit.length) return;
+  const attempt = () => runTransaction(db, async (tx) => {
+    const cur = await Promise.all(hit.map((id) => tx.get(capRef(id)).then((x) => x.data() as Cap | undefined)));
+    const full = cur.filter((c): c is Cap => !!c && c.usedBytes + bytes > c.capBytes);
+    if (full.length) return full;
+    for (const c of cur) if (c) tx.update(capRef(c.folderId), { usedBytes: increment(bytes) } as never);
+    return [];
+  });
+  let full = await attempt();
+  const stale = full.filter((c) => Date.now() - (c.measuredAt?.toMillis?.() ?? 0) > MEASURE_FRESH_MS);
+  if (stale.length) {
+    for (const c of stale) await updateDoc(capRef(c.folderId), { ...(await measure(d, c.folderId)), measuredAt: serverTimestamp() } as never);
+    full = await attempt();
+  }
+  if (full.length) {
+    const c = full[0]!;
+    throw new HttpsError('resource-exhausted', `“${c.folderName}” is full: ${formatBytes(c.usedBytes)} of its ${formatBytes(c.capBytes)} size limit is used`);
+  }
+}
+
+export const capSet = onCall(api.capSet, { ...opts, timeoutSeconds: 120 }, async (req) => {
   const uid = admin(req);
-  const g = await loadGrant(req.data.grantId);
-  if (g.ownerUid !== uid) throw new HttpsError('not-found', 'No such grant');
-  const files = await (await driveFor(uid)).list(`appProperties has { key='dsGrant' and value='${req.data.grantId}' } and trashed = false`);
-  const live = files.filter((f) => f.appProperties?.dsDel !== '1');
-  const usedBytes = live.reduce((n, f) => n + sizeOf(f), 0);
-  await updateDoc(grantRef(req.data.grantId), { usedBytes, updatedAt: serverTimestamp() } as never);
-  return { usedBytes, files: live.length };
+  const a = await accessFor(uid);
+  if (!a.scope.split(' ').includes(DRIVE_FULL_SCOPE)) throw new HttpsError('failed-precondition', 'needs-full-drive');
+  const d = new Drive(a.token);
+  const folder = await d.get(req.data.folderId).catch(() => null);
+  if (!folder || folder.mimeType !== FOLDER_MIME || folder.trashed) throw new HttpsError('invalid-argument', 'Not a folder in your Drive');
+  const old = (await getDoc(capRef(folder.id))).data() as Cap | undefined;
+  if (old && old.ownerUid !== uid) throw new HttpsError('invalid-argument', 'Not a folder in your Drive');
+  // An upload link on this folder has no cap of its own: the folder's size limit is the one.
+  const links = await getDocs(query(collection(db, shares), where('ownerUid', '==', uid), where('folderId', '==', folder.id)));
+  for (const l of links.docs) await updateDoc(l.ref, { capBytes: NO_CAP, updatedAt: serverTimestamp() } as never);
+  if (!req.data.capBytes) { if (old) await deleteDoc(capRef(folder.id)); return {}; }
+  const m = await measure(d, folder.id);
+  const c = { ownerUid: uid, folderId: folder.id, folderName: cleanName(folder.name, 300), capBytes: req.data.capBytes, ...m };
+  await setDoc(capRef(folder.id), { ...c, measuredAt: serverTimestamp(), updatedAt: serverTimestamp() } as never);
+  const { ownerUid: _o, ...view } = c;
+  return { cap: { ...view, measuredAt: Date.now() } };
+});
+
+export const capRecount = onCall(api.capRecount, { ...opts, timeoutSeconds: 120 }, async (req) => {
+  const uid = admin(req);
+  const old = (await getDoc(capRef(req.data.folderId))).data() as Cap | undefined;
+  if (!old || old.ownerUid !== uid) throw new HttpsError('not-found', 'That folder has no cap');
+  const m = await measure(await driveFor(uid), old.folderId);
+  await updateDoc(capRef(old.folderId), { ...m, measuredAt: serverTimestamp() } as never);
+  return { cap: { ...capOut(old), ...m, measuredAt: Date.now() } };
+});
+
+/** Your own app (straight to Google, no gateway) asks before each upload into a capped folder. */
+export const capCharge = onCall(api.capCharge, { ...opts, timeoutSeconds: 120 }, async (req) => {
+  const uid = admin(req);
+  await chargeCaps(uid, req.data.parentId, req.data.bytes);
+  return { ok: true };
 });
 
 /**
  * The gateway's door. Called by the Cloudflare Worker with the person's own Firebase ID token (so
  * req.auth is them) and the gateway key (so a browser cannot call it and get the owner's token).
- * `charge`: bytes an upload is about to add; refused when over the grant's cap.
+ * `charge` / `chargeParent`: an upload is about to add that many bytes there; refused when a capped
+ * folder at or above it would go over (folder caps, chargeCaps).
  */
 export const gatewayGrant = onCall(api.gatewayGrant, opts, async (req) => {
   const want = process.env.GATEWAY_KEY ?? '';
@@ -327,24 +410,17 @@ export const gatewayGrant = onCall(api.gatewayGrant, opts, async (req) => {
   const isOwner = g.ownerUid === uid;
   if (!isOwner && g.granteeEmail !== email) throw new HttpsError('permission-denied', 'This folder is not shared with you');
   const role = isOwner ? 'owner' as const : g.role;
-  let usedBytes = g.usedBytes ?? 0;
   const charge = req.data.charge ?? 0;
   if (charge > 0) {
     if (role === 'viewer') throw new HttpsError('permission-denied', 'Viewers cannot upload');
-    usedBytes = await runTransaction(db, async (tx) => {
-      const cur = (await tx.get(grantRef(req.data.grantId))).data() as Grant | undefined;
-      if (!cur) throw new HttpsError('not-found', 'No such grant');
-      const used = cur.usedBytes ?? 0;
-      if (!isOwner && cur.capBytes > 0 && used + charge > cur.capBytes) throw new HttpsError('resource-exhausted', 'Not enough room left under this folder\'s cap');
-      tx.update(grantRef(req.data.grantId), { usedBytes: increment(charge) } as never);
-      return used + charge;
-    });
+    await chargeCaps(g.ownerUid, req.data.chargeParent || g.folderId, charge);
   }
+  const capped = !(await getDocs(query(collection(db, caps), where('ownerUid', '==', g.ownerUid), limit(1)))).empty;
   const a = await accessFor(g.ownerUid);
   const u = (await getDoc(userRef(uid))).data() as { name?: string } | undefined;
   return {
     folderId: g.folderId, folderName: g.folderName, role, who: email, whoName: u?.name ?? email,
-    capBytes: g.capBytes ?? 0, usedBytes, accessToken: a.token, expiresAt: Date.now() + (a.expiresIn - 120) * 1000,
+    capped, accessToken: a.token, expiresAt: Date.now() + (a.expiresIn - 120) * 1000,
   };
 });
 
@@ -357,18 +433,31 @@ async function rootFolder(d: Drive): Promise<string> {
   return (await d.createFolder(ROOT_FOLDER, undefined, { dsRoot: '1' })).id;
 }
 
+/** An upload link without its own cap: the folder's size limit (a folder cap) is what counts. */
+const NO_CAP = 2 ** 50;
+
 export const createShare = onCall(api.createShare, opts, async (req) => {
   const uid = admin(req);
   const d = await driveFor(uid);
   const ref = doc(collection(db, shares));
-  const folder = await d.createFolder(cleanName(req.data.name), await rootFolder(d), { dsShare: ref.id });
+  let folder: { id: string; name: string };
+  if (req.data.folderId) {
+    const f = await d.get(req.data.folderId).catch(() => null);
+    if (!f || f.mimeType !== FOLDER_MIME || f.trashed) throw new HttpsError('invalid-argument', 'Not a folder in your Drive');
+    const has = await getDocs(query(collection(db, shares), where('ownerUid', '==', uid), where('folderId', '==', f.id), limit(1)));
+    if (!has.empty) return { shareId: has.docs[0]!.id, folderId: f.id };
+    folder = f;
+  } else {
+    if (!req.data.name || !req.data.capBytes) throw new HttpsError('invalid-argument', 'A name and a cap are needed');
+    folder = await d.createFolder(cleanName(req.data.name), await rootFolder(d), { dsShare: ref.id });
+  }
   const pw = req.data.password?.trim();
   await setDoc(ref, {
     ownerUid: uid,
     ownerEmail: String(req.auth!.token.email).toLowerCase(),
-    name: cleanName(req.data.name),
+    name: cleanName(req.data.name ?? folder.name),
     folderId: folder.id,
-    capBytes: req.data.capBytes,
+    capBytes: req.data.capBytes ?? NO_CAP,
     maxFileBytes: req.data.maxFileBytes ?? 0,
     usedBytes: 0, reservedBytes: 0, fileCount: 0,
     enabled: true, uploadLink: true, secret: newSecret(),
@@ -459,14 +548,23 @@ export const syncShare = onCall(api.syncShare, opts, async (req) => {
 export const shareInfo = onCall(api.shareInfo, opts, async (req) => {
   const s = await linkShare(req.data.shareId, req.data.secret);
   return {
-    name: s.name, capBytes: s.capBytes, usedBytes: s.usedBytes, reservedBytes: s.reservedBytes, maxFileBytes: s.maxFileBytes,
+    name: s.name, ...(await linkUsage(s)), maxFileBytes: s.maxFileBytes,
     needsPassword: !!s.passwordHash, open: true, ...(s.publicView ? { folderUrl: folderUrl(s.folderId) } : {}),
   };
 });
 
+/** What the upload page shows: the folder's size limit (capBytes 0 = none) when it has one, else the link's own cap. */
+async function linkUsage(s: Share): Promise<{ capBytes: number; usedBytes: number; reservedBytes: number }> {
+  const cap = (await getDoc(capRef(s.folderId))).data() as Cap | undefined;
+  if (cap) return { capBytes: cap.capBytes, usedBytes: cap.usedBytes, reservedBytes: 0 };
+  return s.capBytes >= NO_CAP ? { capBytes: 0, usedBytes: s.usedBytes, reservedBytes: 0 } : { capBytes: s.capBytes, usedBytes: s.usedBytes, reservedBytes: s.reservedBytes };
+}
+
 /** Hold room for one file under the cap and open its Drive upload session (owner token, caller's Origin). */
 async function startOne(s0: Share, shareId: string, origin: string, d: Drive, f: { name: string; size: number; mime?: string }, by?: string) {
   if (s0.maxFileBytes && f.size > s0.maxFileBytes) throw new HttpsError('out-of-range', 'The file is larger than this link allows');
+  // The folder's size limit (and any capped folder above it) counts uploads through the link too.
+  await chargeCaps(s0.ownerUid, s0.folderId, f.size);
   const upRef = doc(collection(db, uploads, shareId));
   await runTransaction(db, async (tx) => {
     const s = (await tx.get(shareRef(shareId))).data() as Share | undefined;
@@ -575,7 +673,7 @@ export const finishUploads = onCall(api.finishUploads, opts, async (req) => {
     }
   }
   const after = (await getDoc(shareRef(req.data.shareId))).data() as Share;
-  return { results, usedBytes: after.usedBytes, reservedBytes: after.reservedBytes, capBytes: after.capBytes };
+  return { results, ...(await linkUsage(after)) };
 });
 
 /**

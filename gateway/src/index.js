@@ -13,6 +13,8 @@
 import { ID, ROTATABLE, canWrite, checkPatch, classify, moveTargets, multipartMeta } from './policy.js';
 
 const GOOGLE = 'https://www.googleapis.com';
+/** Labels of DriveShare's helper folders, left out of shared listings. */
+const HIDDEN = ['dsFacesHome', 'dsPreviews'];
 const GRANT_TTL = 5 * 60 * 1000;
 const INSIDE_TTL = 10 * 60 * 1000;
 
@@ -62,22 +64,26 @@ async function sha(text) {
   return btoa(String.fromCharCode(...new Uint8Array(d))).slice(0, 32);
 }
 
-/** The grant for this person (and the owner's token), from the function, cached five minutes. */
-async function grantFor(env, idToken, grantId, charge = 0) {
+/**
+ * The grant for this person (and the owner's token), from the function, cached five minutes.
+ * `charge` bytes into `parent`: an upload is starting; the function checks folder caps (size limits).
+ */
+async function grantFor(env, idToken, grantId, charge = 0, parent = '') {
   const k = `${await sha(idToken)}:${grantId}`;
   const hit = grantCache.get(k);
   if (!charge && hit && Date.now() - hit.at < GRANT_TTL && Date.now() < hit.g.expiresAt) return hit.g;
   const res = await fetch(`${env.FUNCTIONS_URL}/gatewayGrant`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${idToken}` },
-    body: JSON.stringify({ data: { grantId, key: env.GATEWAY_KEY, ...(charge ? { charge } : {}) } }),
+    body: JSON.stringify({ data: { grantId, key: env.GATEWAY_KEY, ...(charge ? { charge, ...(parent ? { chargeParent: parent } : {}) } : {}) } }),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok || !body.result) {
     grantCache.delete(k);
     const st = body.error?.status;
     const status = st === 'UNAUTHENTICATED' ? 401 : st === 'NOT_FOUND' ? 404 : st === 'RESOURCE_EXHAUSTED' ? 403 : st === 'PERMISSION_DENIED' ? 403 : 502;
-    throw new Fail(status, body.error?.message ?? `Grant check failed (${res.status})`, st === 'RESOURCE_EXHAUSTED' ? 'storageQuotaExceeded' : 'grant');
+    // 'folderFull', not Drive's storageQuotaExceeded: the app would take a quota reason for a rate limit and retry.
+    throw new Fail(status, body.error?.message ?? `Grant check failed (${res.status})`, st === 'RESOURCE_EXHAUSTED' ? 'folderFull' : 'grant');
   }
   const g = body.result;
   grantCache.set(k, { at: Date.now(), g });
@@ -163,6 +169,8 @@ async function handle(request, env, ctx, origin, allowed) {
       const res = await google(g, target(g, path, params));
       if (!res.ok) return passOn(res);
       const body = await res.json();
+      // The app's own helper folders (face index, video copies) are not for the people it is shared with.
+      if (body.files) body.files = body.files.filter((f) => !HIDDEN.some((k) => f.appProperties?.[k] === '1'));
       learn(grantId, (body.files ?? []).map((f) => f.id));
       return json(body);
     }
@@ -232,7 +240,7 @@ async function handle(request, env, ctx, origin, allowed) {
         } else {
           for (const k of Object.keys(body)) if (k !== 'modifiedTime') delete body[k];
         }
-        if (write && size) g = await grantFor(env, idToken, grantId, size);
+        if (write && size && g.capped && op.kind === 'upload') g = await grantFor(env, idToken, grantId, size, body.parents[0]);
         const h = { 'content-type': 'application/json; charset=UTF-8', 'x-upload-content-length': String(size), origin };
         const t = request.headers.get('x-upload-content-type');
         if (t) h['x-upload-content-type'] = t;
@@ -252,7 +260,7 @@ async function handle(request, env, ctx, origin, allowed) {
       } else {
         meta = meta.modifiedTime ? { modifiedTime: meta.modifiedTime } : {};
       }
-      if (write) g = await grantFor(env, idToken, grantId, bytes.length);
+      if (write && g.capped && op.kind === 'upload') g = await grantFor(env, idToken, grantId, bytes.length, meta.parents[0]);
       const out = new Blob([bytes.subarray(0, part.from), JSON.stringify(meta), bytes.subarray(part.to)]);
       const res = await google(g, target(g, path, params), { method: request.method, headers: { 'content-type': ct }, body: out });
       if (!res.ok) return passOn(res);

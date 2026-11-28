@@ -17,6 +17,7 @@
 import { sendFile } from './upload.ts';
 import { FOLDER_MIME, bytesOf, isRateLimit, isTransient, type DFile, type DriveApi } from './gdrive.ts';
 import { sizes } from './sizes.svelte.ts';
+import { checkLimit } from './grants.svelte.ts';
 import { fromHandle, allowRead, type LocalDir, type LocalFile } from './localfs.ts';
 
 const SMALL = 5 * 1024 * 1024;
@@ -281,6 +282,9 @@ class Run {
     const stopCheck = setInterval(() => { if (this.stopped || this.paused) controller.abort(); }, 500);
     try {
       const folder = await this.folderOf(t.dir);
+      // Your own Drive: a folder with a size limit (or under one) is checked before each file.
+      // (In a shared folder the gateway does this.)
+      if (!t.replace) await checkLimit(this.drive, folder, t.file.size);
       const meta = { name: t.name, parents: [folder], ...(t.file.type ? { mimeType: t.file.type } : {}), ...(t.file.lastModified ? { modifiedTime: new Date(t.file.lastModified).toISOString() } : {}) };
       let made: { id?: string };
       if (t.file.size <= SMALL) {
@@ -300,6 +304,8 @@ class Run {
     } catch (e) {
       if (t.file.size > SMALL) this.stats.sentBytes -= progress.sent;
       if ((e as Error).name === 'AbortError' && (this.stopped || this.paused)) { this.queue.unshift(t); return; }
+      // The folder is full (its size limit): nothing else will fit either.
+      if ((e as { reason?: string }).reason === 'folderFull') { this.fail(pathOf(t.dir, t.name), (e as Error).message, t); this.done(t); this.stop(); return; }
       if (isRateLimit(e)) { await this.slowDown(e); t.notBefore = 0; this.queue.unshift(t); return; }
       if (isTransient(e) && t.tries < 8) {
         t.tries++;
